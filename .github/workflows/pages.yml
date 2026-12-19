@@ -1,0 +1,59 @@
+name: Deploy web app to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Import project files on first run
+        run: |
+          if [ ! -d web/src ]; then
+            curl -fsSL https://cloud-gallery-n73rxn.freebuff.site/assets/src.tgz -o /tmp/src.tgz
+            tar -xzf /tmp/src.tgz -C .
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Import Cloud Gallery project files"
+            git push origin HEAD:main
+          fi
+      - name: Install packages
+        run: npm ci --no-audit --no-fund
+      - name: Build web app for GitHub Pages
+        env:
+          CG_API_BASE: https://cloud-gallery-n73rxn.freebuff.site
+        run: npm run build:web
+      - name: Prepare site files
+        run: |
+          mkdir -p _site
+          cp -r web-dist/assets/. _site/
+          touch _site/.nojekyll
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,15 @@
+node_modules
+.next
+out
+data
+android/build
+android/assets
+android/keystore
+dist
+web-dist
+*.tsbuildinfo
+next-env.d.ts
+.env*.local
+.dev.vars
+.wrangler
+*.secret.json

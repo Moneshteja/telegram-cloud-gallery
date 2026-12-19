@@ -1,0 +1,134 @@
+// Cloud Gallery video stream worker (v3).
+// Serves account videos to the page as byte ranges (HTTP Range).
+// The page supplies bytes from Telegram on demand, so the browser can play,
+// buffer ahead and seek like a normal video URL, without downloading the whole file.
+const STREAM_VERSION = 3;
+const STREAM_PREFIX = "/__tgstream/";
+
+self.addEventListener("install", () => {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+// A page that was opened before this worker became active can ask to be controlled,
+// so it does not have to reload first.
+self.addEventListener("message", (event) => {
+  const data = event.data || {};
+  if (data.type === "claim") {
+    event.waitUntil(self.clients.claim());
+  }
+});
+
+function parseRange(header, total) {
+  const whole = { isRange: false, start: 0, end: total > 0 ? total - 1 : -1 };
+  if (!header || header.includes(",")) return whole;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!m) return whole;
+  const a = m[1] === "" ? null : Number(m[1]);
+  const b = m[2] === "" ? null : Number(m[2]);
+  if ((a === null && b === null) || Number.isNaN(a) || Number.isNaN(b)) return whole;
+  if (a === null) {
+    // Suffix range: the last N bytes.
+    return { isRange: true, start: total > 0 ? Math.max(0, total - b) : 0, end: total > 0 ? total - 1 : -1 };
+  }
+  let end = total > 0 ? total - 1 : -1;
+  if (b !== null) end = total > 0 ? Math.min(b, total - 1) : b;
+  return { isRange: true, start: a, end };
+}
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
+  // The page calls this now and then while a video plays. Each call wakes the
+  // worker and resets its idle timer, so it is not stopped in the middle of a video.
+  if (url.pathname === STREAM_PREFIX + "ping") {
+    event.respondWith(
+      new Response("ok", { status: 200, headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } }),
+    );
+    return;
+  }
+  if (!url.pathname.startsWith(STREAM_PREFIX)) return;
+  if (event.request.method !== "GET") return;
+  event.respondWith(handleStream(event, url));
+});
+
+async function handleStream(event, url) {
+  const total = Number(url.searchParams.get("size") || 0);
+  const mime = url.searchParams.get("mime") || "video/mp4";
+  const parsed = parseRange(event.request.headers.get("Range"), total);
+  if (total > 0 && parsed.start >= total) {
+    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+  }
+  const start = parsed.start;
+  let end = parsed.end;
+  if (total > 0 && (end < 0 || end >= total)) end = total - 1;
+  const length = end >= start ? end - start + 1 : null;
+
+  const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const client = clients.find((c) => c.id === event.clientId) || clients[0];
+  if (!client) return new Response("No page can load this video.", { status: 503 });
+
+  const channel = new MessageChannel();
+  let controller = null;
+  let closed = false;
+
+  // The page sends one chunk for each pull, so the browser controls how much is fetched.
+  const stream = new ReadableStream({
+    start(ctrl) {
+      controller = ctrl;
+      channel.port1.onmessage = (msg) => {
+        if (closed) return;
+        const data = msg.data || {};
+        try {
+          if (data.type === "chunk" && data.buffer) {
+            controller.enqueue(new Uint8Array(data.buffer));
+          } else if (data.type === "done") {
+            closed = true;
+            controller.close();
+          } else if (data.type === "error") {
+            closed = true;
+            controller.error(new Error(data.message || "Could not load this video."));
+          }
+        } catch {
+          /* the browser may have closed the stream already */
+        }
+      };
+      channel.port1.start();
+    },
+    pull() {
+      if (!closed) {
+        try {
+          channel.port1.postMessage({ type: "pull" });
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+    cancel() {
+      closed = true;
+      try {
+        channel.port1.postMessage({ type: "cancel" });
+      } catch {
+        /* ignore */
+      }
+    },
+  });
+
+  // Ask the page for the bytes. Only the page holds the Telegram account session.
+  client.postMessage(
+    { type: "tg-range-request", search: url.search, start, end: length !== null ? end : -1 },
+    [channel.port2],
+  );
+
+  const headers = new Headers();
+  headers.set("Content-Type", mime);
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-Stream-Worker", String(STREAM_VERSION));
+  if (length !== null) headers.set("Content-Length", String(length));
+  if (parsed.isRange && total > 0) headers.set("Content-Range", `bytes ${start}-${end}/${total}`);
+  return new Response(stream, { status: parsed.isRange ? 206 : 200, headers });
+}

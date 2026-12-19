@@ -1,0 +1,16 @@
+/* Small additions for the standalone phone app. The rest comes from app/globals.css. */
+
+.tile img {
+  background: #eceef2;
+}
+
+.viewer-notice {
+  font-size: 12.5px;
+  color: #fecaca;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.tile:disabled {
+  cursor: default;
+}

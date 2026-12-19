@@ -1,0 +1,26 @@
+{
+  "name": "cloud-gallery-local",
+  "main": "../../web-dist/worker.mjs",
+  "compatibility_date": "2026-12-16",
+  "assets": {
+    "directory": "../../web-dist/assets",
+    "binding": "ASSETS"
+  },
+  "vars": {
+    "TELEGRAM_API": "http://127.0.0.1:8788",
+    "AUTH_CONFIG": "{\"username\":\"testowner\",\"password\":\"test-password-1234567890\",\"sessionSecret\":\"local-test-session-secret-0123456789abcdef\"}"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cloud-gallery-local",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "FILES",
+      "bucket_name": "cloud-gallery-local"
+    }
+  ]
+}

@@ -1,0 +1,989 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import Spinner from "../../../components/Spinner";
+import { backend } from "../backend";
+import { sendBackupFile } from "../account";
+import * as localBot from "../localBot";
+import type { ChatInfo, StatusResponse } from "../types";
+
+type BotStatus = { connected: boolean; user: { id: string; name: string; username: string | null } | null; chat: { id: string; title: string } | null; stale: boolean };
+
+type UploadResult = { name: string; ok: boolean; error: string };
+
+type FileEntry = { file: File; parent: any; name: string };
+
+type BackupMode = "bot" | "account";
+
+async function openFolderDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("backup-folder", 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains("handle")) req.result.createObjectStore("handle");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveFolderHandles(handles: any[]): Promise<void> {
+  const db = await openFolderDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("handle", "readwrite");
+    tx.objectStore("handle").put(handles, "dirs");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function loadFolderHandles(): Promise<any[]> {
+  const db = await openFolderDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("handle", "readonly");
+    const req = tx.objectStore("handle").get("dirs");
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function clearFolderHandles(): Promise<void> {
+  const db = await openFolderDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("handle", "readwrite");
+    tx.objectStore("handle").delete("dirs");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function collectFiles(dirHandle: any): Promise<FileEntry[]> {
+  const out: FileEntry[] = [];
+  async function walk(dir: any) {
+    for await (const [name, handle] of dir.entries()) {
+      if (handle.kind === "file") {
+        const file = await handle.getFile();
+        out.push({ file, parent: dir, name });
+      } else if (handle.kind === "directory") {
+        await walk(handle);
+      }
+    }
+  }
+  await walk(dirHandle);
+  return out;
+}
+
+function fileSignature(file: File): string {
+  return `${file.name}|${file.size}|${file.lastModified}`;
+}
+
+function loadSent(): Set<string> {
+  try {
+    const raw = localStorage.getItem("backup_sent");
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveSent(set: Set<string>): void {
+  try {
+    localStorage.setItem("backup_sent", JSON.stringify(Array.from(set)));
+  } catch {
+    /* ignore */
+  }
+}
+
+export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<void> | void }) {
+  const [mode, setMode] = useState<BackupMode>(() => {
+    if (typeof window === "undefined") return "bot";
+    const saved = localStorage.getItem("backup_mode");
+    return saved === "account" ? "account" : "bot";
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("backup_mode", mode);
+    } catch {
+      /* ignore */
+    }
+  }, [mode]);
+
+  // Bot state
+  const [botStatus, setBotStatus] = useState<BotStatus | null>(null);
+  const [botLoading, setBotLoading] = useState(true);
+  const [tokenInput, setTokenInput] = useState("");
+  const [connecting, setConnecting] = useState(false);
+  const [botError, setBotError] = useState<string | null>(null);
+  const [chatIdInput, setChatIdInput] = useState(() => (typeof window !== "undefined" ? localStorage.getItem("backup_bot_chat_id") || "" : ""));
+  const [savingChat, setSavingChat] = useState(false);
+  const [savedBotChat, setSavedBotChat] = useState<{ id: string; title: string } | null>(() => {
+    if (typeof window === "undefined") return null;
+    const id = localStorage.getItem("backup_bot_chat_id");
+    const title = localStorage.getItem("backup_bot_chat_title");
+    return id ? { id, title: title || id } : null;
+  });
+
+  // Account state
+  const [accountStatus, setAccountStatus] = useState<StatusResponse | null>(null);
+  const [accountLoading, setAccountLoading] = useState(true);
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(() => (typeof window !== "undefined" ? localStorage.getItem("backup_account_id") : null));
+  const [backupChatId, setBackupChatId] = useState<string | null>(() => (typeof window !== "undefined" ? localStorage.getItem("backup_chat_id") : null));
+  const [backupChatTitle, setBackupChatTitle] = useState<string | null>(() => (typeof window !== "undefined" ? localStorage.getItem("backup_chat_title") : null));
+  const [chats, setChats] = useState<ChatInfo[]>([]);
+  const [chatFilter, setChatFilter] = useState("");
+  const [loadingChats, setLoadingChats] = useState(false);
+
+  // Common folder state
+  const [folderHandles, setFolderHandles] = useState<any[]>([]);
+  const [permissions, setPermissions] = useState<string[]>([]);
+  const [pickedFiles, setPickedFiles] = useState<File[]>([]);
+  const supportsFsAccess = typeof window !== "undefined" && "showDirectoryPicker" in window;
+
+  const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
+  const [results, setResults] = useState<UploadResult[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const [autoEnabled, setAutoEnabled] = useState(false);
+  const [autoTime, setAutoTime] = useState("01:00");
+
+  // Load bot status from this browser (the backup bot never goes to the server).
+  async function fetchBotStatus(silent = false) {
+    if (!silent) setBotLoading(true);
+    try {
+      const saved = localBot.loadBackupBot();
+      if (!saved) {
+        setBotStatus({ connected: false, user: null, chat: null, stale: false });
+        return;
+      }
+      let user = saved.user;
+      const chat = saved.chat;
+      try {
+        user = await localBot.verifyBackupBot(saved.token);
+        localBot.saveBackupBot({ token: saved.token, user, chat });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "";
+        if (/not accept this bot token|not valid|unauthorized/i.test(msg)) {
+          localBot.saveBackupBot(null);
+          setBotStatus({ connected: false, user: null, chat: null, stale: true });
+          return;
+        }
+      }
+      const next: BotStatus = { connected: true, user, chat, stale: false };
+      setBotStatus(next);
+      if (chat) {
+        setSavedBotChat(chat);
+        try {
+          localStorage.setItem("backup_bot_chat_id", chat.id);
+          localStorage.setItem("backup_bot_chat_title", chat.title);
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch {
+      setBotStatus({ connected: false, user: null, chat: null, stale: false });
+    } finally {
+      setBotLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void fetchBotStatus();
+  }, []);
+
+  // Load account status
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await backend.getStatus();
+        if (!cancelled) setAccountStatus(data);
+      } catch {
+        if (!cancelled) setAccountStatus(null);
+      } finally {
+        if (!cancelled) setAccountLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("backup_auto");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        setAutoEnabled(Boolean(parsed.enabled));
+        if (typeof parsed.time === "string") setAutoTime(parsed.time);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("backup_auto", JSON.stringify({ enabled: autoEnabled, time: autoTime }));
+    } catch {
+      /* ignore */
+    }
+  }, [autoEnabled, autoTime]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const h = await loadFolderHandles();
+        if (!cancelled) setFolderHandles(h);
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const perms = await Promise.all(
+        folderHandles.map(async (h) => {
+          try {
+            const p = await h.queryPermission({ mode: "readwrite" });
+            return p || "prompt";
+          } catch {
+            return "prompt";
+          }
+        }),
+      );
+      if (!cancelled) setPermissions(perms);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [folderHandles]);
+
+  // Default active account
+  useEffect(() => {
+    if (!accountStatus?.accounts?.length) return;
+    const accounts = (accountStatus.accounts || []).filter((a) => !String(a?.id || "").startsWith("bot:"));
+    if (!accounts.length) return;
+    if (activeAccountId && accounts.some((a) => a.id === activeAccountId)) return;
+    const first = accounts[0].id;
+    setActiveAccountId(first);
+    try { localStorage.setItem("backup_account_id", first); } catch { /* ignore */ }
+  }, [accountStatus?.accounts, activeAccountId]);
+
+  // Account chats
+  useEffect(() => {
+    if (!accountStatus?.connected) return;
+    if (!activeAccountId) return;
+    let cancelled = false;
+    setLoadingChats(true);
+    backend
+      .listChats()
+      .then((list) => {
+        if (cancelled) return;
+        const sorted = [...list]
+          .filter((c) => c.accountId === activeAccountId)
+          .sort((a, b) => (a.title === "Saved Messages" ? -1 : b.title === "Saved Messages" ? 1 : a.title.localeCompare(b.title)));
+        setChats(sorted);
+        if (backupChatId && !sorted.some((c) => c.id === backupChatId)) {
+          setBackupChatId(null);
+          setBackupChatTitle(null);
+          localStorage.removeItem("backup_chat_id");
+          localStorage.removeItem("backup_chat_title");
+        }
+      })
+      .catch(() => {
+        /* ignore */
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingChats(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountStatus?.connected, activeAccountId]);
+
+  // Default account backup chat to Saved Messages
+  useEffect(() => {
+    if (mode !== "account") return;
+    if (backupChatId) return;
+    const selfChat = chats.find((c) => c.title === "Saved Messages");
+    if (!selfChat) return;
+    setBackupChatId(selfChat.id);
+    setBackupChatTitle(selfChat.title);
+    try {
+      localStorage.setItem("backup_chat_id", selfChat.id);
+      localStorage.setItem("backup_chat_title", selfChat.title);
+    } catch {
+      /* ignore */
+    }
+  }, [mode, chats, backupChatId]);
+
+  // Bot handlers
+  async function connectBot() {
+    setError(null);
+    setBotError(null);
+    setMessage(null);
+    const token = tokenInput.trim();
+    if (!token) {
+      setBotError("Enter the bot token from @BotFather.");
+      return;
+    }
+    setConnecting(true);
+    try {
+      const clean = localBot.normalizeToken(token);
+      if (!localBot.isTokenFormat(clean)) {
+        setBotError("Enter the bot token from @BotFather. It looks like 123456789:AA… (numbers, a colon, then letters).");
+        return;
+      }
+      const user = await localBot.verifyBackupBot(clean);
+      localBot.saveBackupBot({ token: clean, user, chat: null });
+      setTokenInput("");
+      await fetchBotStatus(true);
+      setMessage("Bot connected in this browser.");
+    } catch (e) {
+      setBotError(e instanceof Error ? e.message : "Could not connect the bot.");
+    } finally {
+      setConnecting(false);
+    }
+  }
+
+  async function disconnectBot() {
+    setError(null);
+    setMessage(null);
+    try {
+      localBot.saveBackupBot(null);
+      await fetchBotStatus(true);
+      setMessage("Bot disconnected.");
+    } catch {
+      setError("Could not disconnect.");
+    }
+  }
+
+  async function saveChat() {
+    setError(null);
+    setMessage(null);
+    const chatId = chatIdInput.trim();
+    if (!chatId) {
+      setError("Enter a chat ID.");
+      return;
+    }
+    setSavingChat(true);
+    try {
+      const saved = localBot.loadBackupBot();
+      if (!saved) {
+        setError("Connect a bot first.");
+        return;
+      }
+      const c = await localBot.getChatInfo(saved.token, chatId);
+      localBot.saveBackupBot({ ...saved, chat: c });
+      setBotStatus((prev) => (prev ? { ...prev, chat: c } : { connected: true, user: saved.user, chat: c, stale: false }));
+      setSavedBotChat(c);
+      try {
+        localStorage.setItem("backup_bot_chat_id", c.id);
+        localStorage.setItem("backup_bot_chat_title", c.title);
+      } catch {
+        /* ignore */
+      }
+      setMessage("Backup chat saved.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Cannot reach Telegram.");
+    } finally {
+      setSavingChat(false);
+    }
+  }
+
+  // Account handlers
+  function chooseAccountChat(chat: ChatInfo) {
+    setBackupChatId(chat.id);
+    setBackupChatTitle(chat.title);
+    localStorage.setItem("backup_chat_id", chat.id);
+    localStorage.setItem("backup_chat_title", chat.title);
+    setMessage("Backup chat selected.");
+  }
+
+  function clearAccountChat() {
+    setBackupChatId(null);
+    setBackupChatTitle(null);
+    localStorage.removeItem("backup_chat_id");
+    localStorage.removeItem("backup_chat_title");
+    setMessage("Backup chat cleared.");
+  }
+
+  // Folder handlers
+  async function chooseFolder() {
+    setError(null);
+    setMessage(null);
+    if (!("showDirectoryPicker" in window)) {
+      setError("This browser does not support folder selection. Use a recent Chrome or Edge.");
+      return;
+    }
+    try {
+      const handle = await (window as any).showDirectoryPicker({ mode: "readwrite" });
+      const newList = [...folderHandles, handle];
+      await saveFolderHandles(newList);
+      setFolderHandles(newList);
+      setMessage("Folder added.");
+    } catch (e) {
+      if (e && (e as any).name !== "AbortError") {
+        setError(e instanceof Error ? e.message : "Could not select the folder.");
+      }
+    }
+  }
+
+  async function grantFolderPermission(index: number) {
+    const handle = folderHandles[index];
+    if (!handle) return;
+    try {
+      const perm = await handle.requestPermission({ mode: "readwrite" });
+      setPermissions((prev) => {
+        const next = [...prev];
+        while (next.length < folderHandles.length) next.push("prompt");
+        next[index] = perm || "prompt";
+        return next;
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not get permission.");
+    }
+  }
+
+  async function removeFolder(index: number) {
+    const newList = folderHandles.filter((_, i) => i !== index);
+    await saveFolderHandles(newList);
+    setFolderHandles(newList);
+    setMessage("Folder removed.");
+  }
+
+  async function removeAllFolders() {
+    await clearFolderHandles();
+    setFolderHandles([]);
+    setMessage("All folders removed.");
+  }
+
+  // Upload
+  async function uploadOne(file: File): Promise<{ ok: boolean; error: string }> {
+    if (mode === "bot") {
+      if (!botStatus?.chat) return { ok: false, error: "Choose a backup chat first." };
+      const saved = localBot.loadBackupBot();
+      if (!saved) return { ok: false, error: "Connect a bot first." };
+      try {
+        return await localBot.sendBackupFile(saved.token, botStatus.chat.id, file, file.name);
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : "Upload failed." };
+      }
+    }
+    // account mode
+    if (!backupChatId) return { ok: false, error: "Choose a backup chat first." };
+    try {
+      await sendBackupFile(backupChatId, file, activeAccountId);
+      return { ok: true, error: "" };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Upload failed.";
+      if (/can'?t write in this chat/i.test(msg) || /CHAT_WRITE_FORBIDDEN/i.test(msg) || /PEER_ID_INVALID/i.test(msg)) {
+        return { ok: false, error: "Cannot write to this chat. Pick a chat you can send to (Saved Messages or a group you can post in)." };
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  async function runBackupAll(auto = false): Promise<boolean> {
+    if (!folderHandles.length) return true;
+    if (mode === "bot" && !botStatus?.chat) return true;
+    if (mode === "account" && !backupChatId) return true;
+
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    setResults([]);
+    try {
+      const sent = loadSent();
+      const allEntries: FileEntry[] = [];
+      for (let i = 0; i < folderHandles.length; i += 1) {
+        const handle = folderHandles[i];
+        const perm = permissions[i] || (await handle.queryPermission({ mode: "readwrite" }));
+        if (perm !== "granted") continue;
+        allEntries.push(...(await collectFiles(handle)));
+      }
+      const entries = allEntries.filter((e) => !sent.has(fileSignature(e.file)));
+      if (!allEntries.length) {
+        setMessage("No files found in the selected folders.");
+        setBusy(false);
+        return true;
+      }
+      if (!entries.length) {
+        setMessage("No new files to back up. Everything was already sent.");
+        setBusy(false);
+        return true;
+      }
+      const deleteAfter = auto ? true : window.confirm(`Send ${entries.length} new files and delete them from this device after success?`);
+      const out: UploadResult[] = [];
+      setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
+
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        setProgress({ done: i, total: entries.length, current: entry.file.name });
+        const { ok, error: err } = await uploadOne(entry.file);
+        if (ok) {
+          sent.add(fileSignature(entry.file));
+          saveSent(sent);
+        }
+        if (ok && deleteAfter) {
+          try {
+            await entry.parent.removeEntry(entry.name);
+          } catch {
+            /* deletion not supported or already gone */
+          }
+        }
+        out.push({ name: entry.file.name, ok, error: ok ? "" : err });
+      }
+
+      setProgress({ done: entries.length, total: entries.length, current: "" });
+      setResults(out);
+      const failed = out.filter((r) => !r.ok).length;
+      const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
+      setMessage(
+        failed
+          ? `${out.length - failed} of ${out.length} files sent. ${failed} failed. ${deleted} deleted from the device.`
+          : deleteAfter
+            ? `All ${out.length} files sent and deleted from the device.`
+            : `All ${out.length} files sent. Files were kept on this device.`,
+      );
+      return failed === 0;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Backup failed.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runPicked(files: File[]): Promise<boolean> {
+    if (!files.length) return true;
+    const sent = loadSent();
+    const toSend = files.filter((f) => !sent.has(fileSignature(f)));
+    if (toSend.length === 0) {
+      setMessage("No new files to back up. Everything selected was already sent.");
+      return true;
+    }
+    const okToSend = window.confirm(`Send ${toSend.length} new files? Files cannot be deleted automatically in this browser.`);
+    if (!okToSend) {
+      setMessage("Backup cancelled.");
+      return true;
+    }
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    setResults([]);
+    const out: UploadResult[] = [];
+    setProgress({ done: 0, total: toSend.length, current: toSend[0].name });
+    for (let i = 0; i < toSend.length; i += 1) {
+      const file = toSend[i];
+      setProgress({ done: i, total: toSend.length, current: file.name });
+      const { ok, error: err } = await uploadOne(file);
+      if (ok) {
+        sent.add(fileSignature(file));
+        saveSent(sent);
+      }
+      out.push({ name: file.name, ok, error: ok ? "" : err });
+    }
+    setProgress({ done: toSend.length, total: toSend.length, current: "" });
+    setResults(out);
+    const failed = out.filter((r) => !r.ok).length;
+    setMessage(
+      failed
+        ? `${out.length - failed} of ${out.length} files sent. ${failed} failed.`
+        : `All ${out.length} files sent.`,
+    );
+    setBusy(false);
+    return failed === 0;
+  }
+
+  const botConnected = !!botStatus?.connected;
+  const botChat = botStatus?.chat || savedBotChat;
+  const accountConnected = !!accountStatus?.connected;
+  const allGranted = folderHandles.length > 0 && folderHandles.length === permissions.length && permissions.every((p) => p === "granted");
+  const hasGrantedFolder = folderHandles.length > 0 && folderHandles.some((_, i) => permissions[i] === "granted");
+
+  const autoReady =
+    mode === "bot"
+      ? botConnected && !!botChat
+      : accountConnected && !!backupChatId;
+
+  useEffect(() => {
+    if (!autoEnabled || !folderHandles.length || !supportsFsAccess) return;
+    if (!autoReady) return;
+    let cancelled = false;
+
+    const check = async () => {
+      if (cancelled) return;
+      const now = new Date();
+      const [h, m] = autoTime.split(":").map((x) => Number(x));
+      const sched = new Date(now);
+      sched.setHours(h, m, 0, 0);
+      const today = now.toISOString().slice(0, 10);
+      const lastRun = localStorage.getItem("backup_last_run");
+      const lastAttempt = localStorage.getItem("backup_last_attempt");
+      if (lastRun === today) return;
+      if (lastAttempt === today) return;
+      if (now < sched) return;
+      const allGrantedNow = folderHandles.length > 0 && folderHandles.length === permissions.length && permissions.every((p) => p === "granted");
+      if (!allGrantedNow) return;
+      localStorage.setItem("backup_last_attempt", today);
+      const ok = await runBackupAll(true);
+      if (ok) localStorage.setItem("backup_last_run", today);
+    };
+
+    void check();
+    const id = window.setInterval(() => void check(), 60000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [autoEnabled, autoTime, folderHandles, permissions, supportsFsAccess, autoReady, mode]);
+
+  if (botLoading || accountLoading) {
+    return (
+      <div className="center-screen">
+        <Spinner />
+      </div>
+    );
+  }
+
+  const filteredChats = chats.filter((c) => {
+    const f = chatFilter.trim().toLowerCase();
+    if (!f) return true;
+    return c.title.toLowerCase().includes(f) || (c.username || "").toLowerCase().includes(f);
+  });
+
+  return (
+    <div className="app">
+      <header className="app-header">
+        <div className="brand">
+          <div className="brand-text">
+            <div className="brand-title">Backup to Telegram</div>
+            <div className="brand-sub">Send folders to a chat</div>
+          </div>
+        </div>
+        <div className="header-actions">
+          <button type="button" className="btn btn-secondary" onClick={() => void onSiteLogout()}>
+            Log out
+          </button>
+        </div>
+      </header>
+
+      <main className="content">
+        {error ? <div className="error-box">{error}</div> : null}
+        {message ? <div className="empty-state" style={{ padding: 12 }}>{message}</div> : null}
+        {mode === "bot" && botStatus?.stale ? <div className="error-box">The saved bot token could not be read. Connect the bot again.</div> : null}
+
+        <section className="card" style={{ margin: 16, padding: 16 }}>
+          <h3>Backup mode</h3>
+          <label style={{ display: "block", marginBottom: 4 }}>
+            <input type="radio" name="backup-mode" checked={mode === "bot"} onChange={() => setMode("bot")} /> Bot (each file up to 50 MB; bot must be admin in the chat)
+          </label>
+          <label style={{ display: "block" }}>
+            <input type="radio" name="backup-mode" checked={mode === "account"} onChange={() => setMode("account")} /> Account (files up to about 2 GB; your account must be able to post in the chat)
+          </label>
+        </section>
+
+        {mode === "bot" ? (
+          <section className="card" style={{ margin: 16, padding: 16 }}>
+            <h3>Bot connection</h3>
+            {botConnected ? (
+              <>
+                <p>
+                  Connected as <strong>{botStatus?.user?.name || "bot"}</strong>
+                  {botStatus?.user?.username ? ` (@${botStatus.user.username})` : ""}
+                </p>
+                <button type="button" className="btn btn-secondary" onClick={() => void disconnectBot()} disabled={busy}>
+                  Disconnect bot
+                </button>
+              </>
+            ) : (
+              <>
+                <p>Paste the bot token from @BotFather. The token is saved in this browser only and never goes to our server.</p>
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="123456789:AA…"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  style={{ marginBottom: 8 }}
+                />
+                {botError ? <div className="error-box">{botError}</div> : null}
+                <button type="button" className="btn btn-primary" onClick={() => void connectBot()} disabled={connecting || busy}>
+                  {connecting ? <Spinner small /> : null} Connect bot
+                </button>
+              </>
+            )}
+          </section>
+        ) : (
+          <section className="card" style={{ margin: 16, padding: 16 }}>
+            <h3>Telegram account</h3>
+            {accountConnected ? (
+              <>
+                <p>Connected as <strong>{(accountStatus?.accounts || []).find((a) => a.id === activeAccountId)?.name || accountStatus?.user?.name || "Telegram user"}</strong>. Backup will send through this account.</p>
+                {(accountStatus?.accounts || []).filter((a) => !String(a?.id || "").startsWith("bot:")).length > 1 ? (
+                  <ul style={{ listStyle: "none", padding: 0, marginTop: 8 }}>
+                    {(accountStatus?.accounts || []).filter((a) => !String(a?.id || "").startsWith("bot:")).map((a) => (
+                      <li key={a.id} style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong>{a.name}</strong>
+                        {a.username ? <span>(@{a.username})</span> : null}
+                        {a.id === activeAccountId ? (
+                          <span style={{ color: "green" }}>active</span>
+                        ) : (
+                          <button type="button" className="btn btn-secondary" onClick={() => { setActiveAccountId(a.id); try { localStorage.setItem("backup_account_id", a.id); } catch {} setBackupChatId(null); setBackupChatTitle(null); localStorage.removeItem("backup_chat_id"); localStorage.removeItem("backup_chat_title"); setMessage("Account switched. Select a backup chat."); }}>
+                            Use this account
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </>
+            ) : (
+              <p>Connect your Telegram account on the Gallery page first. Then come back here.</p>
+            )}
+          </section>
+        )}
+
+        {mode === "bot" ? (
+          <section className="card" style={{ margin: 16, padding: 16 }}>
+            <h3>Backup chat</h3>
+            {botChat ? (
+              <>
+                <p>
+                  Selected chat: <strong>{botChat.title}</strong> ({botChat.id})
+                </p>
+                <p style={{ fontSize: 12, color: "#666" }}>The bot must be able to send messages to this chat. For a group, add the bot and make it an admin.</p>
+              </>
+            ) : (
+              <p>No chat selected yet.</p>
+            )}
+            <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+              <input
+                className="input"
+                placeholder="Chat ID (e.g. -1001234567890)"
+                value={chatIdInput}
+                onChange={(e) => setChatIdInput(e.target.value)}
+                style={{ flex: 1, minWidth: 200 }}
+              />
+              <button type="button" className="btn btn-primary" onClick={() => void saveChat()} disabled={savingChat || busy || !botConnected}>
+                {savingChat ? <Spinner small /> : null} Save chat
+              </button>
+            </div>
+            <p style={{ fontSize: 12, color: "#666", marginTop: 8 }}>
+              Send a message to the bot in the target chat, or use @userinfobot to get the chat ID. The bot must be an admin in groups and channels.
+            </p>
+          </section>
+        ) : (
+          <section className="card" style={{ margin: 16, padding: 16 }}>
+            <h3>Backup chat</h3>
+            {backupChatId ? (
+              <>
+                <p>
+                  Selected chat: <strong>{backupChatTitle || backupChatId}</strong> ({backupChatId})
+                </p>
+                <p style={{ fontSize: 12, color: "#666" }}>Make sure you can send messages to this chat. Otherwise backup will fail.</p>
+                <button type="button" className="btn btn-secondary" onClick={clearAccountChat} disabled={busy}>
+                  Change chat
+                </button>
+              </>
+            ) : (
+              <>
+                <p>Choose the chat where files will be sent.</p>
+                <input
+                  className="input"
+                  placeholder="Filter chats…"
+                  value={chatFilter}
+                  onChange={(e) => setChatFilter(e.target.value)}
+                  style={{ marginBottom: 8 }}
+                />
+                {loadingChats ? (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Spinner small /> Loading chats…
+                  </div>
+                ) : (
+                  <ul className="chat-list" style={{ maxHeight: 240, overflow: "auto", paddingLeft: 0 }}>
+                    {filteredChats.map((chat) => (
+                      <li key={chat.id} style={{ listStyle: "none", marginBottom: 4 }}>
+                        <button type="button" className="btn btn-secondary" style={{ width: "100%", textAlign: "left" }} onClick={() => chooseAccountChat(chat)} disabled={busy}>
+                          {chat.title}
+                          {chat.username ? ` (@${chat.username})` : ""}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+          </section>
+        )}
+
+        <section className="card" style={{ margin: 16, padding: 16 }}>
+          <h3>Folders to back up</h3>
+          <p>
+            Choose one or more folders. Every file in them (and in subfolders) will be sent.
+            {mode === "bot" ? " Each file must be 50 MB or smaller." : " Large files up to about 2 GB are supported."}
+          </p>
+
+          {supportsFsAccess ? (
+            <>
+              <button type="button" className="btn btn-primary" onClick={() => void chooseFolder()} disabled={busy || (mode === "bot" ? !botConnected : !accountConnected)}>
+                {busy ? <Spinner small /> : null} Add folder
+              </button>
+
+              {folderHandles.length ? (
+                <ul style={{ marginTop: 12, paddingLeft: 18 }}>
+                  {folderHandles.map((h, i) => (
+                    <li key={i} style={{ marginBottom: 6 }}>
+                      <strong>{h.name}</strong> — permission: {permissions[i] || "checking"}
+                      {permissions[i] !== "granted" ? (
+                        <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => void grantFolderPermission(i)} disabled={busy}>
+                          Grant access
+                        </button>
+                      ) : null}
+                      <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => void removeFolder(i)} disabled={busy}>
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p style={{ marginTop: 8 }}>No folders selected yet.</p>
+              )}
+
+              <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void runBackupAll(false)}
+                  disabled={
+                    busy ||
+                    !folderHandles.length ||
+                    !hasGrantedFolder ||
+                    (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                  }
+                >
+                  {busy ? <Spinner small /> : null} Back up now
+                </button>
+                <button type="button" className="btn btn-secondary" onClick={() => void removeAllFolders()} disabled={busy || !folderHandles.length}>
+                  Remove all folders
+                </button>
+                <button type="button" className="btn btn-secondary" onClick={() => { localStorage.removeItem("backup_sent"); setMessage("Sent list cleared. Files can be backed up again."); }} disabled={busy}>
+                  Clear sent list
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p>This browser does not support folder access or deleting files. You can still select files; they will be sent but not deleted.</p>
+              <input
+                type="file"
+                multiple
+                // @ts-ignore
+                webkitdirectory=""
+                // @ts-ignore
+                directory=""
+                onChange={(e) => setPickedFiles(Array.from(e.target.files || []))}
+                style={{ marginBottom: 8 }}
+              />
+              <p>{pickedFiles.length} file(s) selected.</p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void runPicked(pickedFiles)}
+                disabled={
+                  busy ||
+                  pickedFiles.length === 0 ||
+                  (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                }
+              >
+                {busy ? <Spinner small /> : null} Back up selected files
+              </button>
+              <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => { localStorage.removeItem("backup_sent"); setMessage("Sent list cleared. Files can be backed up again."); }} disabled={busy}>
+                Clear sent list
+              </button>
+            </>
+          )}
+
+          {!busy && (
+            mode === "bot"
+              ? (!botConnected || !botChat || !folderHandles.length || !hasGrantedFolder)
+              : (!accountConnected || !backupChatId || !folderHandles.length || !hasGrantedFolder)
+          ) ? (
+            <p style={{ marginTop: 8, fontSize: 12, color: "#b91c1c" }}>
+              {mode === "bot"
+                ? !botConnected
+                  ? "Connect the bot first."
+                  : !botChat
+                    ? "Save a backup chat first."
+                    : !folderHandles.length
+                      ? "Add at least one folder to enable backup."
+                      : "Grant access to at least one folder to enable backup."
+                : !accountConnected
+                  ? "Connect your Telegram account on the Gallery page first."
+                  : !backupChatId
+                    ? "Select a backup chat above to enable backup."
+                    : !folderHandles.length
+                      ? "Add at least one folder to enable backup."
+                      : "Grant access to at least one folder to enable backup."}
+            </p>
+          ) : null}
+
+          {progress ? (
+            <p style={{ marginTop: 8 }}>
+              {progress.done}/{progress.total} {progress.current ? `· ${progress.current}` : ""}
+            </p>
+          ) : null}
+
+          {results.length ? (
+            <ul style={{ marginTop: 8, paddingLeft: 18 }}>
+              {results.map((r, i) => (
+                <li key={i} style={{ color: r.ok ? "inherit" : "#b91c1c" }}>
+                  {r.name}: {r.ok ? "sent" : r.error}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+
+        <section className="card" style={{ margin: 16, padding: 16 }}>
+          <h3>Daily schedule</h3>
+          <p>This only runs while this page is open. It runs once per day after the chosen time, including if the device was off at that time and Chrome is opened later.</p>
+          <label style={{ display: "block", marginBottom: 8 }}>
+            <input type="checkbox" checked={autoEnabled} onChange={(e) => setAutoEnabled(e.target.checked)} /> Enable daily auto-backup
+          </label>
+          <label style={{ display: "block", marginBottom: 8 }}>
+            Time:
+            <input type="time" value={autoTime} onChange={(e) => setAutoTime(e.target.value)} style={{ marginLeft: 8 }} />
+          </label>
+          <p style={{ fontSize: 12, color: "#666" }}>
+            The time uses this device's local clock. Auto-backup works only in browsers that support folder access (such as desktop Chrome). On mobile, run the backup manually.
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => (supportsFsAccess ? void runBackupAll(false) : void runPicked(pickedFiles))}
+            disabled={
+              busy ||
+              (supportsFsAccess
+                ? !folderHandles.length || !hasGrantedFolder || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                : pickedFiles.length === 0 || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId))
+            }
+          >
+            {busy ? <Spinner small /> : null} Trigger backup now
+          </button>
+        </section>
+      </main>
+    </div>
+  );
+}

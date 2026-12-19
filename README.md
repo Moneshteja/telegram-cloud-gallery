@@ -1,8 +1,8 @@
-# Cloud Gallery
+# Telegram Cloud Gallery
 
 A private photo and video gallery that shows the media a Telegram **bot** or a **Telegram account** can see, grouped by date like a photo library.
 
-- **Web app (GitHub Pages):** https://moneshteja.github.io
+- **Web app (GitHub Pages):** https://moneshteja.github.io/telegram-cloud-gallery/
 - **Web app (Cloudflare mirror):** https://cloud-gallery-n73rxn.freebuff.site
 - **Sign in:** the owner uses the owner details. Anyone can create a normal account on the sign-in page. Passwords need 8 or more characters, with an uppercase letter, a lowercase letter and a number.
 - **Where data lives:** after sign-in, everything stays in the user's own browser (bot token, Telegram sessions, chat list, media list, previews, cached files). The server only keeps sign-in accounts and sign-in details (time, IP address, browser text).
@@ -11,7 +11,7 @@ A private photo and video gallery that shows the media a Telegram **bot** or a *
 
 ## Use the website
 
-1. Open https://moneshteja.github.io and sign in or create an account.
+1. Open https://moneshteja.github.io/telegram-cloud-gallery/ and sign in or create an account.
 2. For a bot: in Telegram open **@BotFather**, send `/newbot`, follow the steps, copy the token (`123456789:AA…`), add the bot to your group or channel, then open **Connections** in the site and connect the bot. The token is saved only in this browser.
 3. For a full chat history: open **Connections** → **Add account** and sign in with a Telegram phone number and login code. The session is saved only in this browser.
 4. Pick the chats you want and press **Sync new**. The browser reads posts straight from Telegram and keeps them in its own database (IndexedDB).
@@ -45,10 +45,10 @@ A private photo and video gallery that shows the media a Telegram **bot** or a *
 
 Two parts:
 
-1. **Static page files** (GitHub Pages): `https://moneshteja.github.io` serves the files built from `web/src/`. The repository `Moneshteja/Moneshteja.github.io` holds the source; the GitHub Actions workflow `.github/workflows/pages.yml` runs `npm ci`, `npm run build:web` with `CG_API_BASE` set to the Cloudflare address, and publishes `web-dist/assets`.
+1. **Static page files** (GitHub Pages): `https://moneshteja.github.io/telegram-cloud-gallery/` serves the files built from `web/src/`. The repository `Moneshteja/telegram-cloud-gallery` holds the source; the GitHub Actions workflow `.github/workflows/pages.yml` runs `npm ci`, `npm run build:web` with `CG_API_BASE` set to the Cloudflare address, and publishes the built files. All page paths are relative, so they work under the `/telegram-cloud-gallery/` folder.
 2. **Sign-in server** (Cloudflare through Freebuff Sites): `web/worker/index.mjs` serves the sign-in API (`/api/login`, `/api/register`, `/api/logout`, `/api/session`, `/api/users`). It only uses the D1 `settings` table for the user list. It does not store bots, sessions, media or files.
 
-The GitHub Pages page calls the Cloudflare API by its full address. Sign-in uses a signed token kept in the browser (`Authorization: Bearer …`) instead of a cookie, so browsers that block cross-site cookies (Safari on iPhone) still work. Cross-origin calls are allowed only from `https://moneshteja.github.io` (add more with the `ALLOWED_ORIGINS` environment value, comma-separated). The Cloudflare site itself also serves the same app at its own address.
+The GitHub Pages page calls the Cloudflare API by its full address. Sign-in uses a signed token kept in the browser (`Authorization: Bearer …`) instead of a cookie, so browsers that block cross-site cookies (Safari on iPhone) still work. Cross-origin calls are allowed only from `https://moneshteja.github.io` (which covers the `/telegram-cloud-gallery/` page; add more with the `ALLOWED_ORIGINS` environment value, comma-separated). The Cloudflare site also serves the same app at its own address.
 
 Environment and secrets for the Cloudflare site:
 
@@ -73,7 +73,7 @@ CG_API_BASE=https://cloud-gallery-n73rxn.freebuff.site npm run build:web
 
 Cloudflare deploy: the site ID is in `web/site.json`. Deploy the manifest `web-dist/site.manifest.json` with the Sites tool to `preview` first, then `production`. Build without `CG_API_BASE` for that deploy (the page and API share the same address).
 
-GitHub Pages deploy: push to `main` in `Moneshteja/Moneshteja.github.io`, or run the **Deploy web app to GitHub Pages** workflow by hand. Set the Pages source to **GitHub Actions** (done by `GITHUB_CREATE_OR_UPDATE_GITHUB_PAGES_SITE` once).
+GitHub Pages deploy: push to `main` in `Moneshteja/telegram-cloud-gallery`, or run the **Deploy web app to GitHub Pages** workflow by hand.
 
 ### Local test
 
@@ -81,7 +81,4 @@ GitHub Pages deploy: push to `main` in `Moneshteja/Moneshteja.github.io`, or run
 
 ## Legacy files in this repo
 
-These are older versions and are not used by the hosted website:
-
-- **Next.js server** (`app/`, `lib/`, `components/`): the earlier phone-number (GramJS) version. Build with `npm run build:next`.
-- **Android APK** (`android/`, `mobile/`): the on-phone bot app. Build it with `bash android/build-apk.sh`. The signing keystore and built APK are not in this repo.
+The Next.js server (`app/`, `lib/`, `components/`) is the earlier phone-number version and is not used by the hosted website. Build it with `npm run build:next`. The Android APK (`android/`, `mobile/`) is the on-phone bot app; build it with `bash android/build-apk.sh`. The signing keystore and built APK are not in this repo.

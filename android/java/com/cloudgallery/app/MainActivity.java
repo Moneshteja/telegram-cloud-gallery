@@ -6,9 +6,12 @@ import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.View;
@@ -24,7 +27,11 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
@@ -36,14 +43,17 @@ import java.util.Map;
  * in a full-screen WebView. All features (sign-in, Telegram account login, bot
  * login, sync, gallery, video player, backup) come from the website, so the app
  * always matches the site. This shell adds what the page needs on the phone:
- * saving downloaded files to Downloads, the file picker for Backup, and
- * full-screen video.
+ * saving downloaded files to Downloads, the file picker for Backup, backup
+ * folder access, and full-screen video.
  */
 public class MainActivity extends Activity {
     private static final String APP_HOST = "moneshteja.github.io";
     private static final String APP_PATH = "/telegram-cloud-gallery/";
     private static final String APP_URL = "https://" + APP_HOST + APP_PATH;
     private static final int FILE_CHOOSER_REQUEST = 1001;
+    private static final int FOLDER_CHOOSER_REQUEST = 1002;
+    private static final String FOLDER_PREFS = "cg_backup_folders";
+    private static final String FOLDER_KEY = "folders";
 
     private WebView webView;
     private FrameLayout root;
@@ -54,6 +64,8 @@ public class MainActivity extends Activity {
     private final Map<String, OutputStream> saveStreams = new HashMap<>();
     private final Map<String, Uri> saveUris = new HashMap<>();
     private int nextSaveId = 0;
+    private final Map<String, InputStream> readStreams = new HashMap<>();
+    private int nextReadId = 0;
 
     // Added to the page after it loads. Clicks on <a download> links are sent
     // to the AndroidGallery bridge in base64 chunks, because Android WebView
@@ -174,6 +186,25 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == FOLDER_CHOOSER_REQUEST) {
+            String picked = "";
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Exception e) {
+                    try {
+                        getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (Exception ignored) {
+                        /* only temporary access */
+                    }
+                }
+                picked = addFolderToPrefs(uri.toString(), treeDisplayName(uri));
+            }
+            notifyFolderPicked(picked);
+            return;
+        }
         if (requestCode != FILE_CHOOSER_REQUEST) {
             super.onActivityResult(requestCode, resultCode, data);
             return;
@@ -256,6 +287,14 @@ public class MainActivity extends Activity {
             }
             saveStreams.clear();
             saveUris.clear();
+            for (InputStream in : readStreams.values()) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                    /* ignore */
+                }
+            }
+            readStreams.clear();
         }
         if (webView != null) {
             webView.removeJavascriptInterface("AndroidGallery");
@@ -263,6 +302,143 @@ public class MainActivity extends Activity {
             webView = null;
         }
         super.onDestroy();
+    }
+
+    /* ---------------- backup folder access (Storage Access Framework) ---------------- */
+
+    private String treeDisplayName(Uri treeUri) {
+        Cursor c = null;
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            c = getContentResolver().query(docUri,
+                    new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                String name = c.getString(0);
+                if (name != null && !name.isEmpty()) return name;
+            }
+        } catch (Exception ignored) {
+            /* fall back to the URI text */
+        } finally {
+            if (c != null) {
+                try {
+                    c.close();
+                } catch (Exception ignored) {
+                    /* ignore */
+                }
+            }
+        }
+        String seg = treeUri.getLastPathSegment();
+        if (seg != null) {
+            int colon = seg.lastIndexOf(':');
+            String tail = colon >= 0 ? seg.substring(colon + 1) : seg;
+            if (!tail.isEmpty()) return tail;
+        }
+        return "Folder";
+    }
+
+    private JSONArray loadFolders() {
+        try {
+            SharedPreferences sp = getSharedPreferences(FOLDER_PREFS, MODE_PRIVATE);
+            return new JSONArray(sp.getString(FOLDER_KEY, "[]"));
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private void saveFolders(JSONArray arr) {
+        try {
+            getSharedPreferences(FOLDER_PREFS, MODE_PRIVATE).edit()
+                    .putString(FOLDER_KEY, arr.toString()).apply();
+        } catch (Exception ignored) {
+            /* ignore */
+        }
+    }
+
+    private String addFolderToPrefs(String id, String name) {
+        JSONArray arr = loadFolders();
+        try {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null && id.equals(o.optString("id"))) {
+                    o.put("name", name);
+                    saveFolders(arr);
+                    return o.toString();
+                }
+            }
+            JSONObject o = new JSONObject();
+            o.put("id", id);
+            o.put("name", name);
+            arr.put(o);
+            saveFolders(arr);
+            return o.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void notifyFolderPicked(final String json) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) return;
+                webView.evaluateJavascript(
+                        "window.__cgFolderPicked && window.__cgFolderPicked(" + JSONObject.quote(json) + ");",
+                        null);
+            }
+        });
+    }
+
+    private void collectDocs(Uri treeUri, String parentDocId, String prefix, JSONArray out) {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] cols = new String[] {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        };
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(children, cols, null, null, null);
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String docId = c.getString(0);
+                if (docId == null) continue;
+                String name = c.getString(1);
+                if (name == null || name.isEmpty()) name = "file";
+                String mime = c.getString(2);
+                long size = c.isNull(3) ? -1 : c.getLong(3);
+                long modified = c.isNull(4) ? 0 : c.getLong(4);
+                String rel = prefix.isEmpty() ? name : prefix + "/" + name;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    collectDocs(treeUri, docId, rel, out);
+                } else {
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("docId", docId);
+                        o.put("name", name);
+                        o.put("relPath", rel);
+                        o.put("size", size);
+                        o.put("mtime", modified);
+                        o.put("mime", mime == null ? "" : mime);
+                        out.put(o);
+                    } catch (Exception ignored) {
+                        /* skip this file */
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            /* skip this folder part */
+        } finally {
+            if (c != null) {
+                try {
+                    c.close();
+                } catch (Exception ignored) {
+                    /* ignore */
+                }
+            }
+        }
     }
 
     private static String safeFileName(String name) {
@@ -380,6 +556,148 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void abortSave(String id) {
             MainActivity.this.abortSave(id);
+        }
+
+        @JavascriptInterface
+        public void pickBackupFolder() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                        startActivityForResult(intent, FOLDER_CHOOSER_REQUEST);
+                    } catch (Exception e) {
+                        notifyFolderPicked("");
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String listBackupFolders() {
+            return loadFolders().toString();
+        }
+
+        @JavascriptInterface
+        public void removeBackupFolder(String id) {
+            JSONArray arr = loadFolders();
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                if (id != null && id.equals(o.optString("id"))) {
+                    try {
+                        getContentResolver().releasePersistableUriPermission(Uri.parse(id),
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    } catch (Exception ignored) {
+                        /* ignore */
+                    }
+                    continue;
+                }
+                next.put(o);
+            }
+            saveFolders(next);
+        }
+
+        @JavascriptInterface
+        public void removeAllBackupFolders() {
+            JSONArray arr = loadFolders();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                try {
+                    getContentResolver().releasePersistableUriPermission(Uri.parse(o.optString("id")),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Exception ignored) {
+                    /* ignore */
+                }
+            }
+            saveFolders(new JSONArray());
+        }
+
+        @JavascriptInterface
+        public String listBackupFolderFiles(String id) {
+            JSONArray out = new JSONArray();
+            try {
+                Uri treeUri = Uri.parse(id);
+                String rootDoc = DocumentsContract.getTreeDocumentId(treeUri);
+                collectDocs(treeUri, rootDoc, "", out);
+            } catch (Exception ignored) {
+                /* return what we have */
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String beginBackupRead(String folderId, String docId) {
+            try {
+                Uri treeUri = Uri.parse(folderId);
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                InputStream in = getContentResolver().openInputStream(docUri);
+                if (in == null) return "ERR:Could not open the file.";
+                String rid;
+                synchronized (MainActivity.this) {
+                    rid = String.valueOf(++nextReadId);
+                    readStreams.put(rid, in);
+                }
+                return rid;
+            } catch (Exception e) {
+                return "ERR:" + (e.getMessage() == null ? "Could not open the file." : e.getMessage());
+            }
+        }
+
+        @JavascriptInterface
+        public String readBackupChunk(String readId, int maxBytes) {
+            InputStream in;
+            synchronized (MainActivity.this) {
+                in = readStreams.get(readId);
+            }
+            if (in == null) return "ERR:Could not read the file.";
+            try {
+                int cap = Math.max(1024, Math.min(maxBytes, 1024 * 1024));
+                byte[] buf = new byte[cap];
+                int total = 0;
+                while (total < cap) {
+                    int n = in.read(buf, total, cap - total);
+                    if (n < 0) break;
+                    total += n;
+                }
+                if (total <= 0) return "";
+                return Base64.encodeToString(buf, 0, total, Base64.NO_WRAP);
+            } catch (Exception e) {
+                endBackupRead(readId);
+                return "ERR:Could not read the file.";
+            }
+        }
+
+        @JavascriptInterface
+        public void endBackupRead(String readId) {
+            InputStream in;
+            synchronized (MainActivity.this) {
+                in = readStreams.remove(readId);
+            }
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                    /* ignore */
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public String deleteBackupFile(String folderId, String docId) {
+            try {
+                Uri treeUri = Uri.parse(folderId);
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                boolean ok = DocumentsContract.deleteDocument(getContentResolver(), docUri);
+                return ok ? "" : "Could not delete the file.";
+            } catch (Exception e) {
+                return e.getMessage() == null ? "Could not delete the file." : e.getMessage();
+            }
         }
 
         @JavascriptInterface

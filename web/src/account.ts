@@ -873,62 +873,8 @@ function streamKey(accountId: string, chatId: string, messageId: number): string
   return `${accountId}:${chatId}:${messageId}`;
 }
 
-let streamWorkerPromise: Promise<boolean> | null = null;
-
-// Makes sure the service worker is active and controls this page.
-export function prepareVideoStream(): Promise<boolean> {
-  if (typeof navigator !== "undefined" && "serviceWorker" in navigator && navigator.serviceWorker?.controller) {
-    return Promise.resolve(true);
-  }
-  if (streamWorkerPromise) return streamWorkerPromise;
-  streamWorkerPromise = (async () => {
-    try {
-      if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !navigator.serviceWorker) return false;
-      if (typeof window !== "undefined" && !window.isSecureContext) return false;
-      const reg = await navigator.serviceWorker.register("./sw.js", { scope: "./", updateViaCache: "none" });
-      const deadline = Date.now() + 8000;
-      // Wait for the worker to become active, but never wait forever if it fails to install.
-      while (!reg.active && Date.now() < deadline) {
-        await new Promise((resolve) => window.setTimeout(resolve, 100));
-      }
-      if (!navigator.serviceWorker.controller && reg.active) {
-        // The worker may already be active from another tab. Ask it to take this page.
-        try {
-          reg.active.postMessage({ type: "claim" });
-        } catch {
-          /* ignore */
-        }
-      }
-      if (!navigator.serviceWorker.controller) {
-        await new Promise<void>((resolve) => {
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            navigator.serviceWorker.removeEventListener("controllerchange", onChange);
-            window.clearTimeout(timer);
-            resolve();
-          };
-          const onChange = () => {
-            if (navigator.serviceWorker.controller) finish();
-          };
-          const timer = window.setTimeout(finish, Math.max(0, deadline - Date.now()));
-          navigator.serviceWorker.addEventListener("controllerchange", onChange);
-          if (navigator.serviceWorker.controller) finish();
-        });
-      }
-      const ok = Boolean(navigator.serviceWorker.controller);
-      if (!ok) console.warn("CG stream: the service worker is not controlling this page yet.");
-      return ok;
-    } catch (e) {
-      console.warn("CG stream: service worker registration failed.", e);
-      return false;
-    } finally {
-      streamWorkerPromise = null;
-    }
-  })();
-  return streamWorkerPromise;
-}
+import { prepareVideoStream } from "./videoStreamWorker";
+export { prepareVideoStream };
 
 // The service worker asks the page for video bytes, one chunk per pull.
 if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {

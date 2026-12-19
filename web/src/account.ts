@@ -885,7 +885,7 @@ export function prepareVideoStream(): Promise<boolean> {
     try {
       if (typeof navigator === "undefined" || !("serviceWorker" in navigator) || !navigator.serviceWorker) return false;
       if (typeof window !== "undefined" && !window.isSecureContext) return false;
-      const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/", updateViaCache: "none" });
+      const reg = await navigator.serviceWorker.register("./sw.js", { scope: "./", updateViaCache: "none" });
       const deadline = Date.now() + 8000;
       // Wait for the worker to become active, but never wait forever if it fails to install.
       while (!reg.active && Date.now() < deadline) {
@@ -975,7 +975,7 @@ function startStreamPing(): void {
   activeStreamRanges += 1;
   if (streamPingTimer !== null) return;
   streamPingTimer = window.setInterval(() => {
-    void fetch("/__tgstream/ping", { cache: "no-store" }).catch(() => {});
+    void fetch("__tgstream/ping", { cache: "no-store" }).catch(() => {});
   }, STREAM_PING_MS);
 }
 function stopStreamPing(): void {
@@ -1715,7 +1715,7 @@ const accountBackend: Backend & {
           size: String(size),
         });
         if (duration > 0) params.set("duration", String(duration));
-        return `/__tgstream/video?${params.toString()}`;
+        return `__tgstream/video?${params.toString()}`;
       }
       console.warn("CG stream: using the full download instead.", { workerReady, size });
     }

@@ -1,9 +1,11 @@
-// Cloud Gallery video stream worker (v3).
+// Telegram Cloud Gallery video stream worker (v3).
 // Serves account videos to the page as byte ranges (HTTP Range).
 // The page supplies bytes from Telegram on demand, so the browser can play,
 // buffer ahead and seek like a normal video URL, without downloading the whole file.
 const STREAM_VERSION = 3;
 const STREAM_PREFIX = "/__tgstream/";
+const STREAM_SCOPE = new URL(self.registration.scope).pathname.replace(/\/$/, "");
+const SCOPE_PREFIX = STREAM_SCOPE + STREAM_PREFIX;
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -44,13 +46,13 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   // The page calls this now and then while a video plays. Each call wakes the
   // worker and resets its idle timer, so it is not stopped in the middle of a video.
-  if (url.pathname === STREAM_PREFIX + "ping") {
+  if (url.pathname === SCOPE_PREFIX + "ping") {
     event.respondWith(
       new Response("ok", { status: 200, headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } }),
     );
     return;
   }
-  if (!url.pathname.startsWith(STREAM_PREFIX)) return;
+  if (!url.pathname.startsWith(SCOPE_PREFIX)) return;
   if (event.request.method !== "GET") return;
   event.respondWith(handleStream(event, url));
 });

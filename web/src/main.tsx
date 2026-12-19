@@ -131,7 +131,7 @@ function Home() {
         <div className="brand-mark brand-mark-lg">
           <Spinner />
         </div>
-        <p className="splash-text">Loading Cloud Gallery…</p>
+        <p className="splash-text">Loading Telegram Cloud Gallery…</p>
       </div>
     );
   }
@@ -172,7 +172,7 @@ function Home() {
       return (
         <div className="center-screen">
           <div className="card">
-            <h1 className="card-title">Cannot reach Cloud Gallery</h1>
+            <h1 className="card-title">Cannot reach Telegram Cloud Gallery</h1>
             <p className="card-text">{loadError}</p>
             <button type="button" className="btn btn-primary btn-block" onClick={() => void retry()} disabled={busy}>
               {busy ? <Spinner small /> : null}
@@ -190,7 +190,7 @@ function Home() {
         <div className="brand-mark brand-mark-lg">
           <Spinner />
         </div>
-        <p className="splash-text">Loading Cloud Gallery…</p>
+        <p className="splash-text">Loading Telegram Cloud Gallery…</p>
       </div>
     );
   }

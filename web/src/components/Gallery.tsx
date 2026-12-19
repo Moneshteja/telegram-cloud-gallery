@@ -428,7 +428,7 @@ export default function Gallery({
             <LogoIcon width={22} height={22} />
           </div>
           <div className="brand-text">
-            <div className="brand-title">Cloud Gallery</div>
+            <div className="brand-title">Telegram Cloud Gallery</div>
             <div className="brand-sub" title={chat?.title || "All accounts"}>
               {chat?.title || "All accounts"}
             </div>

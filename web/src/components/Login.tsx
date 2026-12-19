@@ -58,7 +58,7 @@ export default function Login({ onDone }: { onDone: () => void }) {
             <LogoIcon width={30} height={30} />
           </div>
           <div>
-            <div className="auth-brand-title">Cloud Gallery</div>
+            <div className="auth-brand-title">Telegram Cloud Gallery</div>
             <div className="auth-brand-sub">Your Telegram group, shown like a photo library</div>
           </div>
         </div>

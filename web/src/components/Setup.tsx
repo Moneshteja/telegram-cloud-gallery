@@ -107,7 +107,7 @@ export default function Setup({
               <form onSubmit={sendCode}>
                 <h1 className="card-title">Enter the phone number</h1>
                 <p className="card-text">
-                  Use a separate Telegram account. Telegram Cloud Gallery will only read and download media. It will never send,
+                  Use a separate Telegram account. Telegram Telegram Cloud Gallery will only read and download media. It will never send,
                   delete, or change messages.
                 </p>
                 <label className="label" htmlFor="phone">Phone number</label>

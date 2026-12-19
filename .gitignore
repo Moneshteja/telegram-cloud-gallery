@@ -12,4 +12,3 @@ next-env.d.ts
 .dev.vars
 .wrangler
 *.secret.json
-android/keystore/cloudgallery.jks

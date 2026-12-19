@@ -22,6 +22,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
       - name: Apply rename and project-page paths (one time)
         run: |
           changed=0
@@ -60,6 +64,10 @@ jobs:
             git commit -m "Rename to Telegram Cloud Gallery and use project-page paths"
             git push origin HEAD:main
           fi
+      - name: Build Android APK
+        run: |
+          chmod +x android/build-apk.sh
+          bash android/build-apk.sh
       - name: Install packages
         run: npm ci --no-audit --no-fund
       - name: Build web app for GitHub Pages
@@ -70,13 +78,18 @@ jobs:
         run: |
           mkdir -p _site
           cp -r web-dist/assets/. _site/
-          cp public/CloudGallery.apk _site/CloudGallery.apk
+          cp dist/CloudGallery.apk _site/CloudGallery.apk
           cp public/download.html _site/download.html
           touch _site/.nojekyll
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+      - name: Put the new APK in the GitHub release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload apk-v3.0 dist/CloudGallery.apk --clobber
   deploy:
     environment:
       name: github-pages

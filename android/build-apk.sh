@@ -71,10 +71,6 @@ find "$BUILD/classes" -name '*.class' > "$BUILD/classes.txt"
 echo "== aligning"
 "$BT/zipalign" -f -p 4 "$BUILD/base.apk" "$BUILD/aligned.apk"
 
-if [ ! -f "$KS" ] && [ -f "$KS_DIR/cloudgallery.jks.b64" ]; then
-  echo "== restoring signing key from cloudgallery.jks.b64"
-  base64 -d "$KS_DIR/cloudgallery.jks.b64" > "$KS"
-fi
 if [ ! -f "$KS" ]; then
   echo "== creating signing key ($KS)"
   keytool -genkeypair -v \

@@ -15,6 +15,16 @@ type FileEntry = { file: File; parent: any; name: string };
 
 type BackupMode = "bot" | "account";
 
+type AndroidFolder = { id: string; name: string };
+type AndroidFile = { docId: string; name: string; relPath: string; size: number; mtime: number; mime: string };
+
+function getAndroidBridge(): any | null {
+  if (typeof window === "undefined") return null;
+  const b = (window as any).AndroidGallery;
+  if (b && typeof b.pickBackupFolder === "function" && typeof b.listBackupFolders === "function") return b;
+  return null;
+}
+
 async function openFolderDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open("backup-folder", 1);
@@ -140,6 +150,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [permissions, setPermissions] = useState<string[]>([]);
   const [pickedFiles, setPickedFiles] = useState<File[]>([]);
   const supportsFsAccess = typeof window !== "undefined" && "showDirectoryPicker" in window;
+  // The phone app (Android WebView) has no folder picker API. It uses the app bridge instead.
+  const useAndroidFolders = !!getAndroidBridge();
+  const [androidFolders, setAndroidFolders] = useState<AndroidFolder[]>([]);
 
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
   const [results, setResults] = useState<UploadResult[]>([]);
@@ -232,6 +245,40 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
   }, [autoEnabled, autoTime]);
+
+  const refreshAndroidFolders = useCallback(() => {
+    const b = getAndroidBridge();
+    if (!b) return;
+    try {
+      const arr = JSON.parse(b.listBackupFolders() || "[]");
+      setAndroidFolders(
+        Array.isArray(arr)
+          ? arr.filter((f: any) => f && typeof f.id === "string").map((f: any) => ({ id: f.id, name: String(f.name || "Folder") }))
+          : [],
+      );
+    } catch {
+      setAndroidFolders([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!useAndroidFolders) return;
+    refreshAndroidFolders();
+    (window as any).__cgFolderPicked = (json: string) => {
+      if (json) {
+        setMessage("Folder added.");
+        setError(null);
+      }
+      refreshAndroidFolders();
+    };
+    return () => {
+      try {
+        delete (window as any).__cgFolderPicked;
+      } catch {
+        (window as any).__cgFolderPicked = null;
+      }
+    };
+  }, [useAndroidFolders, refreshAndroidFolders]);
 
   useEffect(() => {
     let cancelled = false;
@@ -468,6 +515,74 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setMessage("All folders removed.");
   }
 
+  // Folder handlers for the phone app
+  function addAndroidFolder() {
+    setError(null);
+    setMessage(null);
+    const b = getAndroidBridge();
+    if (!b) {
+      setError("Folder selection is not available in this app.");
+      return;
+    }
+    try {
+      b.pickBackupFolder();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not open the folder picker.");
+    }
+  }
+
+  function removeAndroidFolder(id: string) {
+    const b = getAndroidBridge();
+    if (!b) return;
+    try {
+      b.removeBackupFolder(id);
+    } catch {
+      /* ignore */
+    }
+    refreshAndroidFolders();
+    setMessage("Folder removed.");
+  }
+
+  function clearAndroidFolders() {
+    const b = getAndroidBridge();
+    if (!b) return;
+    try {
+      b.removeAllBackupFolders();
+    } catch {
+      /* ignore */
+    }
+    refreshAndroidFolders();
+    setMessage("All folders removed.");
+  }
+
+  async function readAndroidFile(b: any, folderId: string, entry: AndroidFile): Promise<File> {
+    const started = b.beginBackupRead(folderId, entry.docId);
+    if (typeof started !== "string" || started.indexOf("ERR:") === 0) {
+      throw new Error(typeof started === "string" && started.indexOf("ERR:") === 0 ? started.slice(4) : "Could not open the file.");
+    }
+    const readId = started;
+    const parts: BlobPart[] = [];
+    try {
+      for (;;) {
+        const b64 = b.readBackupChunk(readId, 512 * 1024);
+        if (typeof b64 !== "string") throw new Error("Could not read the file.");
+        if (b64.indexOf("ERR:") === 0) throw new Error(b64.slice(4));
+        if (!b64) break;
+        const bin = atob(b64);
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) u8[i] = bin.charCodeAt(i);
+        parts.push(u8);
+      }
+    } finally {
+      try {
+        b.endBackupRead(readId);
+      } catch {
+        /* ignore */
+      }
+    }
+    return new File(parts, entry.name || "file", { type: entry.mime || "" });
+  }
+
   // Upload
   async function uploadOne(file: File): Promise<{ ok: boolean; error: string }> {
     if (mode === "bot") {
@@ -494,7 +609,98 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }
 
+  async function runAndroidBackup(auto = false): Promise<boolean> {
+    const b = getAndroidBridge();
+    if (!b) return true;
+    if (!androidFolders.length) return true;
+    if (mode === "bot" && !botStatus?.chat) return true;
+    if (mode === "account" && !backupChatId) return true;
+
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    setResults([]);
+    try {
+      const sent = loadSent();
+      const entries: { folderId: string; file: AndroidFile; sig: string }[] = [];
+      let totalFound = 0;
+      for (const folder of androidFolders) {
+        let list: AndroidFile[] = [];
+        try {
+          const parsed = JSON.parse(b.listBackupFolderFiles(folder.id) || "[]");
+          if (Array.isArray(parsed)) list = parsed;
+        } catch {
+          list = [];
+        }
+        for (const item of list) {
+          if (!item || typeof item.docId !== "string") continue;
+          totalFound += 1;
+          const sig = `android:${folder.id}:${item.relPath || item.name}|${item.size}|${item.mtime}`;
+          if (!sent.has(sig)) entries.push({ folderId: folder.id, file: item, sig });
+        }
+      }
+      if (!totalFound) {
+        setMessage("No files found in the selected folders.");
+        return true;
+      }
+      if (!entries.length) {
+        setMessage("No new files to back up. Everything was already sent.");
+        return true;
+      }
+      const deleteAfter = auto ? true : window.confirm(`Send ${entries.length} new files and delete them from this device after success?`);
+      const out: UploadResult[] = [];
+      setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
+
+      for (let i = 0; i < entries.length; i += 1) {
+        const item = entries[i];
+        setProgress({ done: i, total: entries.length, current: item.file.name });
+        let ok = false;
+        let err = "";
+        try {
+          const file = await readAndroidFile(b, item.folderId, item.file);
+          const res = await uploadOne(file);
+          ok = res.ok;
+          err = res.error;
+        } catch (e) {
+          ok = false;
+          err = e instanceof Error ? e.message : "Could not read the file.";
+        }
+        if (ok) {
+          sent.add(item.sig);
+          saveSent(sent);
+          if (deleteAfter) {
+            try {
+              b.deleteBackupFile(item.folderId, item.file.docId);
+            } catch {
+              /* deletion not supported or already gone */
+            }
+          }
+        }
+        out.push({ name: item.file.name, ok, error: ok ? "" : err });
+      }
+
+      setProgress({ done: entries.length, total: entries.length, current: "" });
+      setResults(out);
+      const failed = out.filter((r) => !r.ok).length;
+      const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
+      setMessage(
+        failed
+          ? `${out.length - failed} of ${out.length} files sent. ${failed} failed. ${deleted} deleted from the device.`
+          : deleteAfter
+            ? `All ${out.length} files sent and deleted from the device.`
+            : `All ${out.length} files sent. Files were kept on this device.`,
+      );
+      return failed === 0;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Backup failed.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function runBackupAll(auto = false): Promise<boolean> {
+    if (useAndroidFolders) return runAndroidBackup(auto);
     if (!folderHandles.length) return true;
     if (mode === "bot" && !botStatus?.chat) return true;
     if (mode === "account" && !backupChatId) return true;
@@ -609,8 +815,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const botConnected = !!botStatus?.connected;
   const botChat = botStatus?.chat || savedBotChat;
   const accountConnected = !!accountStatus?.connected;
-  const allGranted = folderHandles.length > 0 && folderHandles.length === permissions.length && permissions.every((p) => p === "granted");
   const hasGrantedFolder = folderHandles.length > 0 && folderHandles.some((_, i) => permissions[i] === "granted");
+  const hasAnyFolder = useAndroidFolders ? androidFolders.length > 0 : folderHandles.length > 0;
+  const hasGrantedAny = useAndroidFolders ? androidFolders.length > 0 : hasGrantedFolder;
 
   const autoReady =
     mode === "bot"
@@ -618,7 +825,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       : accountConnected && !!backupChatId;
 
   useEffect(() => {
-    if (!autoEnabled || !folderHandles.length || !supportsFsAccess) return;
+    if (!autoEnabled) return;
+    if (useAndroidFolders ? !androidFolders.length : !folderHandles.length || !supportsFsAccess) return;
     if (!autoReady) return;
     let cancelled = false;
 
@@ -634,7 +842,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       if (lastRun === today) return;
       if (lastAttempt === today) return;
       if (now < sched) return;
-      const allGrantedNow = folderHandles.length > 0 && folderHandles.length === permissions.length && permissions.every((p) => p === "granted");
+      const allGrantedNow = useAndroidFolders
+        ? androidFolders.length > 0
+        : folderHandles.length > 0 && folderHandles.length === permissions.length && permissions.every((p) => p === "granted");
       if (!allGrantedNow) return;
       localStorage.setItem("backup_last_attempt", today);
       const ok = await runBackupAll(true);
@@ -647,7 +857,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [autoEnabled, autoTime, folderHandles, permissions, supportsFsAccess, autoReady, mode]);
+  }, [autoEnabled, autoTime, folderHandles, permissions, androidFolders, useAndroidFolders, supportsFsAccess, autoReady, mode]);
 
   if (botLoading || accountLoading) {
     return (
@@ -835,7 +1045,49 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             {mode === "bot" ? " Each file must be 50 MB or smaller." : " Large files up to about 2 GB are supported."}
           </p>
 
-          {supportsFsAccess ? (
+          {useAndroidFolders ? (
+            <>
+              <button type="button" className="btn btn-primary" onClick={addAndroidFolder} disabled={busy || (mode === "bot" ? !botConnected : !accountConnected)}>
+                Add folder
+              </button>
+
+              {androidFolders.length ? (
+                <ul style={{ marginTop: 12, paddingLeft: 18 }}>
+                  {androidFolders.map((f) => (
+                    <li key={f.id} style={{ marginBottom: 6 }}>
+                      <strong>{f.name}</strong>
+                      <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => removeAndroidFolder(f.id)} disabled={busy}>
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p style={{ marginTop: 8 }}>No folders selected yet.</p>
+              )}
+
+              <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void runBackupAll(false)}
+                  disabled={
+                    busy ||
+                    !androidFolders.length ||
+                    (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                  }
+                >
+                  {busy ? <Spinner small /> : null} Back up now
+                </button>
+                <button type="button" className="btn btn-secondary" onClick={clearAndroidFolders} disabled={busy || !androidFolders.length}>
+                  Remove all folders
+                </button>
+                <button type="button" className="btn btn-secondary" onClick={() => { localStorage.removeItem("backup_sent"); setMessage("Sent list cleared. Files can be backed up again."); }} disabled={busy}>
+                  Clear sent list
+                </button>
+              </div>
+            </>
+          ) : supportsFsAccess ? (
             <>
               <button type="button" className="btn btn-primary" onClick={() => void chooseFolder()} disabled={busy || (mode === "bot" ? !botConnected : !accountConnected)}>
                 {busy ? <Spinner small /> : null} Add folder
@@ -917,8 +1169,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
           {!busy && (
             mode === "bot"
-              ? (!botConnected || !botChat || !folderHandles.length || !hasGrantedFolder)
-              : (!accountConnected || !backupChatId || !folderHandles.length || !hasGrantedFolder)
+              ? (!botConnected || !botChat || !hasAnyFolder || !hasGrantedAny)
+              : (!accountConnected || !backupChatId || !hasAnyFolder || !hasGrantedAny)
           ) ? (
             <p style={{ marginTop: 8, fontSize: 12, color: "#b91c1c" }}>
               {mode === "bot"
@@ -926,14 +1178,14 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   ? "Connect the bot first."
                   : !botChat
                     ? "Save a backup chat first."
-                    : !folderHandles.length
+                    : !hasAnyFolder
                       ? "Add at least one folder to enable backup."
                       : "Grant access to at least one folder to enable backup."
                 : !accountConnected
                   ? "Connect your Telegram account on the Gallery page first."
                   : !backupChatId
                     ? "Select a backup chat above to enable backup."
-                    : !folderHandles.length
+                    : !hasAnyFolder
                       ? "Add at least one folder to enable backup."
                       : "Grant access to at least one folder to enable backup."}
             </p>
@@ -972,13 +1224,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => (supportsFsAccess ? void runBackupAll(false) : void runPicked(pickedFiles))}
+                        onClick={() => ((useAndroidFolders || supportsFsAccess) ? void runBackupAll(false) : void runPicked(pickedFiles))}
             disabled={
               busy ||
-              (supportsFsAccess
-                ? !folderHandles.length || !hasGrantedFolder || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
-                : pickedFiles.length === 0 || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId))
-            }
+              (useAndroidFolders || supportsFsAccess
+                ? !hasAnyFolder || !hasGrantedAny || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                : pickedFiles.length === 0 || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId))}
           >
             {busy ? <Spinner small /> : null} Trigger backup now
           </button>

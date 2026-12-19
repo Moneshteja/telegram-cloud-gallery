@@ -15,50 +15,62 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Cloud Gallery phone app.
+ * Telegram Cloud Gallery phone app.
  *
- * The whole app (login to Telegram, photo index, previews, viewer) runs in this
- * WebView. Nothing is sent to a server of ours and no computer is needed.
- * The web files live in the APK assets and are served from
- * https://appassets.androidplatform.net/ so the page has a secure origin
- * (needed for WebCrypto, WebSocket to Telegram and local storage).
+ * The app shows the website https://moneshteja.github.io/telegram-cloud-gallery/
+ * in a full-screen WebView. All features (sign-in, Telegram account login, bot
+ * login, sync, gallery, video player, backup) come from the website, so the app
+ * always matches the site. This shell adds what the page needs on the phone:
+ * saving downloaded files to Downloads, the file picker for Backup, and
+ * full-screen video.
  */
 public class MainActivity extends Activity {
-    private static final String APP_HOST = "appassets.androidplatform.net";
-    private static final String APP_URL = "https://" + APP_HOST + "/";
+    private static final String APP_HOST = "moneshteja.github.io";
+    private static final String APP_PATH = "/telegram-cloud-gallery/";
+    private static final String APP_URL = "https://" + APP_HOST + APP_PATH;
+    private static final int FILE_CHOOSER_REQUEST = 1001;
 
     private WebView webView;
     private FrameLayout root;
     private View fullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
+    private ValueCallback<Uri[]> filePathCallback;
 
     private final Map<String, OutputStream> saveStreams = new HashMap<>();
     private final Map<String, Uri> saveUris = new HashMap<>();
     private int nextSaveId = 0;
 
-    private static final int HTTP_CHUNK_BYTES = 96 * 1024;
-    private final Map<String, HttpURLConnection> httpConns = new HashMap<>();
-    private final Map<String, InputStream> httpStreams = new HashMap<>();
-    private int nextHttpId = 0;
+    // Added to the page after it loads. Clicks on <a download> links are sent
+    // to the AndroidGallery bridge in base64 chunks, because Android WebView
+    // does not download blob: links or streamed links on its own.
+    private static final String DOWNLOAD_SHIM =
+            "(function(){if(window.__tgDl)return;window.__tgDl=true;" +
+            "function b64(u8){var s='',CH=0x8000;for(var i=0;i<u8.length;i+=CH){s+=String.fromCharCode.apply(null,u8.subarray(i,i+CH));}return btoa(s);}" +
+            "async function save(a){var G=window.AndroidGallery;var href=a.href||a.getAttribute('href');if(!G||!href)return;" +
+            "var name=a.getAttribute('download')||'gallery-file';var id=null;" +
+            "try{var res=await fetch(href,{credentials:'include'});if(!res.ok)throw new Error('HTTP '+res.status);" +
+            "var type=(res.headers.get('content-type')||'').split(';')[0];id=G.beginSave(name,type);if(id.indexOf('ERR:')===0){id=null;throw new Error('save');}" +
+            "if(res.body&&res.body.getReader){var reader=res.body.getReader();for(;;){var r=await reader.read();if(r.done)break;if(r.value&&r.value.length){var w=G.writeChunk(id,b64(r.value));if(w)throw new Error(w);}}}" +
+            "else{var buf=new Uint8Array(await res.arrayBuffer());var w2=G.writeChunk(id,b64(buf));if(w2)throw new Error(w2);}" +
+            "var e=G.endSave(id);id=null;if(e)throw new Error(e);" +
+            "}catch(err){if(id){try{G.abortSave(id);}catch(x){}}try{G.toast('Could not download the file.');}catch(x){}}}" +
+            "document.addEventListener('click',function(ev){var t=ev.target;var a=t&&t.closest?t.closest('a[download]'):null;if(!a)return;ev.preventDefault();ev.stopImmediatePropagation();save(a);},true);" +
+            "})();";
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -75,6 +87,7 @@ public class MainActivity extends Activity {
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setMediaPlaybackRequiresUserGesture(true);
@@ -84,19 +97,17 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
-            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                return serveAsset(request.getUrl());
-            }
-
-            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                String scheme = uri.getScheme();
-                String host = uri.getHost();
-                if ("https".equals(scheme) && APP_HOST.equalsIgnoreCase(host)) return false;
+                if (isAppUrl(uri)) return false;
                 // Links to other sites (for example my.telegram.org) open in the phone browser.
                 openExternal(uri);
                 return true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                view.evaluateJavascript(DOWNLOAD_SHIM, null);
             }
         });
 
@@ -119,34 +130,38 @@ public class MainActivity extends Activity {
             public void onHideCustomView() {
                 exitFullscreen();
             }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                    FileChooserParams params) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+                try {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    startActivityForResult(Intent.createChooser(intent, "Choose files"), FILE_CHOOSER_REQUEST);
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    return false;
+                }
+                return true;
+            }
         });
 
         webView.loadUrl(APP_URL);
     }
 
-    private WebResourceResponse serveAsset(Uri uri) {
-        if (!APP_HOST.equalsIgnoreCase(uri.getHost())) return null;
+    private boolean isAppUrl(Uri uri) {
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
         String path = uri.getPath();
-        if (path == null || path.isEmpty() || "/".equals(path)) path = "/index.html";
-        if (!"/index.html".equals(path) && !"/app.js".equals(path) && !"/app.css".equals(path)) {
-            return notFound();
-        }
-        try {
-            InputStream stream = getAssets().open(path.substring(1));
-            String mime = path.endsWith(".html")
-                    ? "text/html"
-                    : path.endsWith(".js") ? "application/javascript" : "text/css";
-            Map<String, String> headers = new HashMap<>();
-            headers.put("Cache-Control", "no-cache");
-            return new WebResourceResponse(mime, "utf-8", 200, "OK", headers, stream);
-        } catch (IOException e) {
-            return notFound();
-        }
-    }
-
-    private WebResourceResponse notFound() {
-        return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found",
-                new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+        if (!"https".equalsIgnoreCase(scheme) || !APP_HOST.equalsIgnoreCase(host)) return false;
+        if (path == null) return false;
+        return path.startsWith(APP_PATH) || path.equals(APP_PATH.substring(0, APP_PATH.length() - 1));
     }
 
     private void openExternal(Uri uri) {
@@ -154,6 +169,31 @@ public class MainActivity extends Activity {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (ActivityNotFoundException e) {
             Toast.makeText(this, "No app can open this link.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != FILE_CHOOSER_REQUEST) {
+            super.onActivityResult(requestCode, resultCode, data);
+            return;
+        }
+        Uri[] result = null;
+        if (resultCode == RESULT_OK && data != null) {
+            if (data.getClipData() != null) {
+                int count = data.getClipData().getItemCount();
+                Uri[] uris = new Uri[count];
+                for (int i = 0; i < count; i++) {
+                    uris[i] = data.getClipData().getItemAt(i).getUri();
+                }
+                result = uris;
+            } else if (data.getData() != null) {
+                result = new Uri[] { data.getData() };
+            }
+        }
+        if (filePathCallback != null) {
+            filePathCallback.onReceiveValue(result);
+            filePathCallback = null;
         }
     }
 
@@ -216,22 +256,6 @@ public class MainActivity extends Activity {
             }
             saveStreams.clear();
             saveUris.clear();
-            for (InputStream in : httpStreams.values()) {
-                try {
-                    in.close();
-                } catch (IOException ignored) {
-                    /* ignore */
-                }
-            }
-            httpStreams.clear();
-            for (HttpURLConnection conn : httpConns.values()) {
-                try {
-                    conn.disconnect();
-                } catch (Exception ignored) {
-                    /* ignore */
-                }
-            }
-            httpConns.clear();
         }
         if (webView != null) {
             webView.removeJavascriptInterface("AndroidGallery");
@@ -270,7 +294,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Methods exposed to the app as window.AndroidGallery: save to Downloads, and native HTTP download. */
+    /** Methods exposed to the page as window.AndroidGallery. */
     private class Bridge {
         @JavascriptInterface
         public String beginSave(String name, String mime) {
@@ -353,82 +377,21 @@ public class MainActivity extends Activity {
             return "";
         }
 
-        /** Starts a GET download with the phone's HTTP client. Returns "OK:<id>:<status>" or "ERR:<reason>". */
         @JavascriptInterface
-        public String httpOpen(String url) {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(30000);
-                conn.setReadTimeout(60000);
-                conn.setRequestMethod("GET");
-                conn.setRequestProperty("Accept-Encoding", "identity");
-                int code = conn.getResponseCode();
-                InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                String id;
-                synchronized (MainActivity.this) {
-                    id = String.valueOf(++nextHttpId);
-                    httpConns.put(id, conn);
-                    if (in != null) httpStreams.put(id, in);
+        public void abortSave(String id) {
+            MainActivity.this.abortSave(id);
+        }
+
+        @JavascriptInterface
+        public void toast(String text) {
+            if (text == null) return;
+            final String message = text;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show();
                 }
-                return "OK:" + id + ":" + code;
-            } catch (Exception e) {
-                if (conn != null) {
-                    try {
-                        conn.disconnect();
-                    } catch (Exception ignored) {
-                        /* ignore */
-                    }
-                }
-                return "ERR:" + (e.getMessage() == null ? "network error" : e.getMessage());
-            }
-        }
-
-        /** Reads the next part of a download as base64. Returns "" at the end, or "ERR:<reason>". */
-        @JavascriptInterface
-        public String httpRead(String id) {
-            InputStream in;
-            synchronized (MainActivity.this) {
-                in = httpStreams.get(id);
-            }
-            if (in == null) return "";
-            try {
-                byte[] buf = new byte[HTTP_CHUNK_BYTES];
-                int n = in.read(buf);
-                if (n <= 0) return "";
-                return Base64.encodeToString(buf, 0, n, Base64.NO_WRAP);
-            } catch (Exception e) {
-                closeHttp(id);
-                return "ERR:" + (e.getMessage() == null ? "read error" : e.getMessage());
-            }
-        }
-
-        @JavascriptInterface
-        public void httpClose(String id) {
-            closeHttp(id);
-        }
-    }
-
-    private void closeHttp(String id) {
-        InputStream in;
-        HttpURLConnection conn;
-        synchronized (this) {
-            in = httpStreams.remove(id);
-            conn = httpConns.remove(id);
-        }
-        if (in != null) {
-            try {
-                in.close();
-            } catch (IOException ignored) {
-                /* ignore */
-            }
-        }
-        if (conn != null) {
-            try {
-                conn.disconnect();
-            } catch (Exception ignored) {
-                /* ignore */
-            }
+            });
         }
     }
 }

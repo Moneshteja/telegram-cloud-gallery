@@ -4,7 +4,6 @@ out
 data
 android/build
 android/assets
-android/keystore
 dist
 web-dist
 *.tsbuildinfo
@@ -13,3 +12,4 @@ next-env.d.ts
 .dev.vars
 .wrangler
 *.secret.json
+android/keystore/cloudgallery.jks

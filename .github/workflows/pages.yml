@@ -26,42 +26,40 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Apply rename and project-page paths (one time)
+      - name: One-time source fixes (video stream worker, app name)
         run: |
-          changed=0
-          if grep -q 'register("/sw.js"' web/src/account.ts; then
-            sed -i 's#register("/sw.js", { scope: "/", updateViaCache: "none" })#register("./sw.js", { scope: "./", updateViaCache: "none" })#; s#fetch("/__tgstream/ping"#fetch("__tgstream/ping"#; s#`/__tgstream/video?#`__tgstream/video?#' web/src/account.ts
-            changed=1
-          fi
-          if grep -q 'startsWith(STREAM_PREFIX)' web/public/sw.js; then
-            sed -i 's#^const STREAM_PREFIX = "/__tgstream/";#const STREAM_PREFIX = "/__tgstream/";\nconst STREAM_SCOPE = new URL(self.registration.scope).pathname.replace(/\\/$/, "");\nconst SCOPE_PREFIX = STREAM_SCOPE + STREAM_PREFIX;#' web/public/sw.js
-            sed -i 's#STREAM_PREFIX + "ping"#SCOPE_PREFIX + "ping"#; s#url.pathname.startsWith(STREAM_PREFIX)#url.pathname.startsWith(SCOPE_PREFIX)#' web/public/sw.js
-            sed -i 's#^// Cloud Gallery video stream worker#// Telegram Cloud Gallery video stream worker#' web/public/sw.js
-            changed=1
-          fi
-          for f in web/src/components/Login.tsx web/src/components/Gallery.tsx mobile/src/index.html; do
-            if grep -q '>Cloud Gallery<' "$f"; then
-              sed -i 's#>Cloud Gallery<#>Telegram Cloud Gallery<#' "$f"
-              changed=1
-            fi
-          done
-          if grep -q 'Loading Cloud Gallery' web/src/main.tsx; then
-            sed -i 's#Loading Cloud Gallery#Loading Telegram Cloud Gallery#g; s#Cannot reach Cloud Gallery#Cannot reach Telegram Cloud Gallery#g' web/src/main.tsx
-            changed=1
-          fi
-          if grep -q 'Cloud Gallery will only' web/src/components/Setup.tsx; then
-            sed -i 's#Cloud Gallery will only#Telegram Cloud Gallery will only#' web/src/components/Setup.tsx
-            changed=1
-          fi
-          if grep -q '>Cloud Gallery</string>' android/res/values/strings.xml; then
-            sed -i 's#>Cloud Gallery</string>#>Telegram Cloud Gallery</string>#' android/res/values/strings.xml
-            changed=1
-          fi
-          if [ "$changed" = "1" ]; then
+          python3 - <<'EOF'
+          from pathlib import Path
+          import re
+
+          changed = False
+
+          # Move prepareVideoStream to its own module, so the page always registers
+          # its own worker even when an old site-root worker controls the page.
+          account = Path("web/src/account.ts")
+          text = account.read_text(encoding="utf-8")
+          start = text.find("let streamWorkerPromise: Promise<boolean> | null = null;")
+          end = text.find("// The service worker asks the page for video bytes")
+          if start >= 0 and end > start and 'from "./videoStreamWorker"' not in text:
+              block = 'import { prepareVideoStream } from "./videoStreamWorker";\nexport { prepareVideoStream };\n\n'
+              account.write_text(text[:start] + block + text[end:], encoding="utf-8")
+              changed = True
+
+          # The old rename step kept adding "Telegram" to this sentence on every run.
+          setup = Path("web/src/components/Setup.tsx")
+          text = setup.read_text(encoding="utf-8")
+          fixed = re.sub(r"Telegram(?: Telegram)+ Cloud Gallery will only", "Telegram Cloud Gallery will only", text)
+          if fixed != text:
+              setup.write_text(fixed, encoding="utf-8")
+              changed = True
+
+          print("changed:", changed)
+          EOF
+          if [ -n "$(git status --porcelain)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
-            git commit -m "Rename to Telegram Cloud Gallery and use project-page paths"
+            git commit -m "Video: always use this page's own service worker; fix app name text"
             git push origin HEAD:main
           fi
       - name: Build Android APK

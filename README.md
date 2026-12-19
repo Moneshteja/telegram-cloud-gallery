@@ -3,10 +3,11 @@
 A private photo and video gallery that shows the media a Telegram **bot** or a **Telegram account** can see, grouped by date like a photo library.
 
 - **Web app (GitHub Pages):** https://moneshteja.github.io/telegram-cloud-gallery/
+- **Android APK download:** https://moneshteja.github.io/telegram-cloud-gallery/download.html (file: `public/CloudGallery.apk` in this repo)
 - **Web app (Cloudflare mirror):** https://cloud-gallery-n73rxn.freebuff.site
 - **Sign in:** the owner uses the owner details. Anyone can create a normal account on the sign-in page. Passwords need 8 or more characters, with an uppercase letter, a lowercase letter and a number.
 - **Where data lives:** after sign-in, everything stays in the user's own browser (bot token, Telegram sessions, chat list, media list, previews, cached files). The server only keeps sign-in accounts and sign-in details (time, IP address, browser text).
-- **Android:** the APK in `android/` (built from `mobile/`) is a separate on-device app. It needs no server at all.
+- **Android:** the APK in `public/CloudGallery.apk` (source in `android/`, `mobile/`) is a separate on-device app. It needs no server at all.
 - **iPhone / iPad:** no app. Use the website in Safari.
 
 ## Use the website
@@ -39,13 +40,13 @@ A private photo and video gallery that shows the media a Telegram **bot** or a *
 - Anyone can self-register at the sign-in page (`POST /api/register`). New accounts are always normal users.
 - The owner creates admin accounts through the Users page. Admins can see and remove all accounts except their own and the owner's. The owner account lives in `AUTH_CONFIG` and is not in the list.
 - For each created account the server stores: username, password hash, role, created time, last sign-in time, last sign-in IP address and browser text, plus the last 20 sign-ins. The owner and admins see this in **Users**.
-- Nothing else is sent to the server. Bot tokens, Telegram sessions, chats, media lists, previews and files stay in each user's browser.
+- Nothing else is sent to the server. Bot tokens, Telegram sessions, chat lists, media lists, previews and files stay in each user's browser.
 
 ## How it is hosted
 
 Two parts:
 
-1. **Static page files** (GitHub Pages): `https://moneshteja.github.io/telegram-cloud-gallery/` serves the files built from `web/src/`. The repository `Moneshteja/telegram-cloud-gallery` holds the source; the GitHub Actions workflow `.github/workflows/pages.yml` runs `npm ci`, `npm run build:web` with `CG_API_BASE` set to the Cloudflare address, and publishes the built files. All page paths are relative, so they work under the `/telegram-cloud-gallery/` folder.
+1. **Static page files** (GitHub Pages): `https://moneshteja.github.io/telegram-cloud-gallery/` serves the files built from `web/src/`. The repository `Moneshteja/telegram-cloud-gallery` holds the source; the GitHub Actions workflow `.github/workflows/pages.yml` runs `npm ci`, `npm run build:web` with `CG_API_BASE` set to the Cloudflare address, and publishes the built files plus the APK download page (`download.html` and `CloudGallery.apk`). All page paths are relative, so they work under the `/telegram-cloud-gallery/` folder.
 2. **Sign-in server** (Cloudflare through Freebuff Sites): `web/worker/index.mjs` serves the sign-in API (`/api/login`, `/api/register`, `/api/logout`, `/api/session`, `/api/users`). It only uses the D1 `settings` table for the user list. It does not store bots, sessions, media or files.
 
 The GitHub Pages page calls the Cloudflare API by its full address. Sign-in uses a signed token kept in the browser (`Authorization: Bearer …`) instead of a cookie, so browsers that block cross-site cookies (Safari on iPhone) still work. Cross-origin calls are allowed only from `https://moneshteja.github.io` (which covers the `/telegram-cloud-gallery/` page; add more with the `ALLOWED_ORIGINS` environment value, comma-separated). The Cloudflare site also serves the same app at its own address.
@@ -81,4 +82,6 @@ GitHub Pages deploy: push to `main` in `Moneshteja/telegram-cloud-gallery`, or r
 
 ## Legacy files in this repo
 
-The Next.js server (`app/`, `lib/`, `components/`) is the earlier phone-number version and is not used by the hosted website. Build it with `npm run build:next`. The Android APK (`android/`, `mobile/`) is the on-phone bot app; build it with `bash android/build-apk.sh`. The signing keystore and built APK are not in this repo.
+The Next.js server (`app/`, `lib/`, `components/`) is the earlier phone-number version and is not used by the hosted website. Build it with `npm run build:next`.
+
+The Android app source is in `android/` and `mobile/`. Build the APK with `bash android/build-apk.sh` (needs Android tools). The signing keystore is not in this repo. The built file `public/CloudGallery.apk` is the earlier on-device build (version 2.4, Android 10 or newer) and is published on the download page.

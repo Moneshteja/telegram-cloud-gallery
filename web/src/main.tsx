@@ -27,7 +27,16 @@ function Home() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [view, setView] = useState<"gallery" | "charts" | "backup" | "connections" | "users">("gallery");
+  const [view, setView] = useState<"gallery" | "charts" | "backup" | "connections" | "users">(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const v = params.get("view");
+      if (v === "backup" || v === "charts" || v === "connections" || v === "users" || v === "gallery") return v;
+    } catch {
+      /* ignore */
+    }
+    return "gallery";
+  });
 
   useEffect(() => {
     let stopped = false;

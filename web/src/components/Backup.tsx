@@ -5,6 +5,7 @@ import Spinner from "../../../components/Spinner";
 import { backend } from "../backend";
 import { sendBackupFile } from "../account";
 import * as localBot from "../localBot";
+import { isBackupDue, localDayKey } from "../backupSchedule";
 import type { ChatInfo, StatusResponse } from "../types";
 
 type BotStatus = { connected: boolean; user: { id: string; name: string; username: string | null } | null; chat: { id: string; title: string } | null; stale: boolean };
@@ -129,6 +130,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }, [mode]);
 
+  // Bot state
   const [botStatus, setBotStatus] = useState<BotStatus | null>(null);
   const [botLoading, setBotLoading] = useState(true);
   const [tokenInput, setTokenInput] = useState("");
@@ -143,6 +145,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     return id ? { id, title: title || id } : null;
   });
 
+  // Account state
   const [accountStatus, setAccountStatus] = useState<StatusResponse | null>(null);
   const [accountLoading, setAccountLoading] = useState(true);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(() => (typeof window !== "undefined" ? localStorage.getItem("backup_account_id") : null));
@@ -152,10 +155,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [chatFilter, setChatFilter] = useState("");
   const [loadingChats, setLoadingChats] = useState(false);
 
+  // Common folder state
   const [folderHandles, setFolderHandles] = useState<any[]>([]);
   const [permissions, setPermissions] = useState<string[]>([]);
   const [pickedFiles, setPickedFiles] = useState<File[]>([]);
   const supportsFsAccess = typeof window !== "undefined" && "showDirectoryPicker" in window;
+  // The phone app (Android WebView) has no folder picker API. It uses the app bridge instead.
   const useAndroidFolders = !!getAndroidBridge();
   const [androidFolders, setAndroidFolders] = useState<AndroidFolder[]>([]);
 
@@ -165,9 +170,38 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
-  const [autoEnabled, setAutoEnabled] = useState(false);
-  const [autoTime, setAutoTime] = useState("01:00");
+  const [autoEnabled, setAutoEnabled] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      const saved = localStorage.getItem("backup_auto");
+      if (!saved) return false;
+      const parsed = JSON.parse(saved);
+      return Boolean(parsed && parsed.enabled);
+    } catch {
+      return false;
+    }
+  });
+  const [autoTime, setAutoTime] = useState(() => {
+    if (typeof window === "undefined") return "01:00";
+    try {
+      const saved = localStorage.getItem("backup_auto");
+      if (!saved) return "01:00";
+      const parsed = JSON.parse(saved);
+      return parsed && typeof parsed.time === "string" && parsed.time ? parsed.time : "01:00";
+    } catch {
+      return "01:00";
+    }
+  });
+  const [lastAutoRun, setLastAutoRun] = useState(() => {
+    if (typeof window === "undefined") return "";
+    try {
+      return localStorage.getItem("backup_last_run") || "";
+    } catch {
+      return "";
+    }
+  });
 
+  // Load bot status from this browser (the backup bot never goes to the server).
   async function fetchBotStatus(silent = false) {
     if (!silent) setBotLoading(true);
     try {
@@ -211,6 +245,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     void fetchBotStatus();
   }, []);
 
+  // Load account status
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -230,34 +265,24 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
   useEffect(() => {
     try {
-      const saved = localStorage.getItem("backup_auto");
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        setAutoEnabled(Boolean(parsed.enabled));
-        if (typeof parsed.time === "string") setAutoTime(parsed.time);
-      }
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
-  useEffect(() => {
-    try {
       localStorage.setItem("backup_auto", JSON.stringify({ enabled: autoEnabled, time: autoTime }));
     } catch {
       /* ignore */
     }
   }, [autoEnabled, autoTime]);
 
+  // Keep the Android background service in sync with the auto-backup toggle.
   useEffect(() => {
     const b = getAndroidBridge();
     if (!b || typeof b.setAutoBackupEnabled !== "function") return;
     try {
+      // Set the time first, then enable. Enabling reschedules the alarm with the saved time.
+      if (typeof b.setAutoBackupTime === "function") b.setAutoBackupTime(autoTime);
       b.setAutoBackupEnabled(autoEnabled);
     } catch {
       /* ignore */
     }
-  }, [autoEnabled]);
+  }, [autoEnabled, autoTime]);
 
   const refreshAndroidFolders = useCallback(() => {
     const b = getAndroidBridge();
@@ -328,6 +353,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     };
   }, [folderHandles]);
 
+  // Default active account
   useEffect(() => {
     if (!accountStatus?.accounts?.length) return;
     const accounts = (accountStatus.accounts || []).filter((a) => !String(a?.id || "").startsWith("bot:"));
@@ -338,6 +364,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     try { localStorage.setItem("backup_account_id", first); } catch { /* ignore */ }
   }, [accountStatus?.accounts, activeAccountId]);
 
+  // Account chats
   useEffect(() => {
     if (!accountStatus?.connected) return;
     if (!activeAccountId) return;
@@ -369,6 +396,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     };
   }, [accountStatus?.connected, activeAccountId]);
 
+  // Default account backup chat to Saved Messages
   useEffect(() => {
     if (mode !== "account") return;
     if (backupChatId) return;
@@ -384,6 +412,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }, [mode, chats, backupChatId]);
 
+  // Bot handlers
   async function connectBot() {
     setError(null);
     setBotError(null);
@@ -457,6 +486,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }
 
+  // Account handlers
   function chooseAccountChat(chat: ChatInfo) {
     setBackupChatId(chat.id);
     setBackupChatTitle(chat.title);
@@ -473,6 +503,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setMessage("Backup chat cleared.");
   }
 
+  // Folder handlers
   async function chooseFolder() {
     setError(null);
     setMessage(null);
@@ -522,6 +553,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setMessage("All folders removed.");
   }
 
+  // Folder handlers for the phone app
   function addAndroidFolder() {
     setError(null);
     setMessage(null);
@@ -593,6 +625,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     return new File(parts, entry.name || "file", { type: entry.mime || "" });
   }
 
+  // Upload
   async function uploadOne(file: File): Promise<{ ok: boolean; error: string }> {
     if (mode === "bot") {
       if (!botStatus?.chat) return { ok: false, error: "Choose a backup chat first." };
@@ -604,6 +637,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         return { ok: false, error: e instanceof Error ? e.message : "Upload failed." };
       }
     }
+    // account mode
     if (!backupChatId) return { ok: false, error: "Choose a backup chat first." };
     try {
       await sendBackupFile(backupChatId, file, activeAccountId);
@@ -658,10 +692,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const deleteAfter = auto ? true : window.confirm(`Send ${entries.length} new files and delete them from this device after success?`);
       const out: UploadResult[] = [];
       setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
+      if (b && typeof b.showBackupProgress === "function") b.showBackupProgress(0, entries.length, entries[0].file.name);
 
       for (let i = 0; i < entries.length; i += 1) {
         const item = entries[i];
         setProgress({ done: i, total: entries.length, current: item.file.name });
+        if (b && typeof b.showBackupProgress === "function") b.showBackupProgress(i, entries.length, item.file.name);
         let ok = false;
         let err = "";
         try {
@@ -690,6 +726,11 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setProgress({ done: entries.length, total: entries.length, current: "" });
       setResults(out);
       const failed = out.filter((r) => !r.ok).length;
+      const _b = (typeof window !== "undefined" ? (window as any).AndroidGallery : null);
+      if (_b && typeof _b.showBackupResult === "function") {
+        const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
+        _b.showBackupResult(out.length - failed, failed, failedNames);
+      }
       const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
       setMessage(
         failed
@@ -718,6 +759,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setMessage(null);
     setResults([]);
     try {
+      // Make sure permission is granted before reading. On a user click we can
+      // ask for it here, so the user does not have to grant it separately.
       let effectivePerms: string[];
       if (!auto) {
         const nextPerms = [...permissions];
@@ -792,6 +835,11 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setProgress({ done: entries.length, total: entries.length, current: "" });
       setResults(out);
       const failed = out.filter((r) => !r.ok).length;
+      const _b = (typeof window !== "undefined" ? (window as any).AndroidGallery : null);
+      if (_b && typeof _b.showBackupResult === "function") {
+        const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
+        _b.showBackupResult(out.length - failed, failed, failedNames);
+      }
       const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
       setMessage(
         failed
@@ -879,22 +927,34 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     const check = async () => {
       if (cancelled) return;
       const now = new Date();
-      const [h, m] = autoTime.split(":").map((x) => Number(x));
-      const sched = new Date(now);
-      sched.setHours(h, m, 0, 0);
-      const today = now.toISOString().slice(0, 10);
-      const lastRun = localStorage.getItem("backup_last_run");
-      const lastAttempt = localStorage.getItem("backup_last_attempt");
-      if (lastRun === today) { notifyAndroidBackupIdle(); return; }
-      if (lastAttempt === today) { notifyAndroidBackupIdle(); return; }
-      if (now < sched) { notifyAndroidBackupIdle(); return; }
+      const today = localDayKey(now);
+      let lastRun: string | null = null;
+      let lastAttempt: string | null = null;
+      try {
+        lastRun = localStorage.getItem("backup_last_run");
+        lastAttempt = localStorage.getItem("backup_last_attempt");
+      } catch {
+        /* ignore */
+      }
+      if (!isBackupDue(now, autoTime, lastRun, lastAttempt)) { notifyAndroidBackupIdle(); return; }
       const allGrantedNow = useAndroidFolders
         ? androidFolders.length > 0
         : folderHandles.length > 0 && folderHandles.length === permissions.length && permissions.every((p) => p === "granted");
       if (!allGrantedNow) { notifyAndroidBackupIdle(); return; }
-      localStorage.setItem("backup_last_attempt", today);
+      try {
+        localStorage.setItem("backup_last_attempt", today);
+      } catch {
+        /* ignore */
+      }
       const ok = await runBackupAll(true);
-      if (ok) localStorage.setItem("backup_last_run", today);
+      if (ok) {
+        try {
+          localStorage.setItem("backup_last_run", today);
+        } catch {
+          /* ignore */
+        }
+        setLastAutoRun(today);
+      }
       notifyAndroidBackupIdle();
     };
 
@@ -904,7 +964,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [autoEnabled, autoTime, folderHandles, permissions, androidFolders, useAndroidFolders, supportsFsAccess, autoReady, mode]);
+  }, [autoEnabled, autoTime, folderHandles, permissions, androidFolders, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
 
   if (botLoading || accountLoading) {
     return (
@@ -1265,6 +1325,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             Time:
             <input type="time" value={autoTime} onChange={(e) => setAutoTime(e.target.value)} style={{ marginLeft: 8 }} />
           </label>
+          <p style={{ fontSize: 12, color: "#666" }}>Last auto-backup: {lastAutoRun || "never"}</p>
           <p style={{ fontSize: 12, color: "#666" }}>
             The time uses this device's local clock. Auto-backup works only in browsers that support folder access (such as desktop Chrome). On mobile, run the backup manually.
           </p>

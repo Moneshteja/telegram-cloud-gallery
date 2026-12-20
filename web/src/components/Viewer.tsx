@@ -124,6 +124,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   const [pip, setPip] = useState(false);
   const [audioTracks, setAudioTracks] = useState<{ id: string; label: string; language: string; enabled: boolean }[]>([]);
   const [nativeVideoSaving, setNativeVideoSaving] = useState(false);
+  const [showAudioConfirm, setShowAudioConfirm] = useState(false);
   const [showTrackMenu, setShowTrackMenu] = useState(false);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showViewMenu, setShowViewMenu] = useState(false);
@@ -1062,7 +1063,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       <div className="vp-menu-wrap">
                         <button type="button" className="vp-btn" onClick={() => {
                           const G = (window as any).AndroidGallery;
-                          if (G && typeof G.beginNativeVideo === "function") { void playInNativePlayer(); return; }
+                          if (G && typeof G.beginNativeVideo === "function") { setShowAudioConfirm(true); return; }
                           setShowTrackMenu((s) => !s); setShowSpeedMenu(false);
                         }} disabled={locked || nativeVideoSaving} title="Audio tracks">{nativeVideoSaving ? "Loading…" : "Audio"}</button>
                         {showTrackMenu ? (
@@ -1107,6 +1108,22 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
           {notice ? <div className="viewer-notice">{notice}</div> : null}
         </div>
       </div>
+
+      {showAudioConfirm ? (
+        <div className="viewer" role="dialog" aria-modal="true" style={{ zIndex: 1000 }}>
+          <div className="viewer-inner" style={{ maxWidth: 420, margin: "auto" }}>
+            <div className="viewer-foot" style={{ padding: 20 }}>
+              <p style={{ margin: 0, marginBottom: 16 }}>
+                Audio track switching is not available in this player. To switch audio tracks, the video must be opened in the native video player, which downloads the full file first. Continue?
+              </p>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button type="button" className="viewer-btn" onClick={() => setShowAudioConfirm(false)}>Cancel</button>
+                <button type="button" className="viewer-btn" onClick={() => { setShowAudioConfirm(false); void playInNativePlayer(); }}>OK</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -200,6 +200,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       return "";
     }
   });
+  const [notifPermission, setNotifPermission] = useState("");
 
   // Load bot status from this browser (the backup bot never goes to the server).
   async function fetchBotStatus(silent = false) {
@@ -271,7 +272,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }, [autoEnabled, autoTime]);
 
-  // Keep the Android background service in sync with the auto-backup toggle.
+  // Keep the Android alarm in sync with the auto-backup toggle.
   useEffect(() => {
     const b = getAndroidBridge();
     if (!b || typeof b.setAutoBackupEnabled !== "function") return;
@@ -283,6 +284,33 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
   }, [autoEnabled, autoTime]);
+
+  const refreshNotifPermission = useCallback(() => {
+    const b = getAndroidBridge();
+    if (!b || typeof b.getNotificationPermission !== "function") {
+      setNotifPermission("");
+      return;
+    }
+    try {
+      setNotifPermission(String(b.getNotificationPermission()));
+    } catch {
+      setNotifPermission("");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!useAndroidFolders) return;
+    refreshNotifPermission();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refreshNotifPermission();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", refreshNotifPermission);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", refreshNotifPermission);
+    };
+  }, [useAndroidFolders, refreshNotifPermission]);
 
   const refreshAndroidFolders = useCallback(() => {
     const b = getAndroidBridge();
@@ -731,6 +759,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
         _b.showBackupResult(out.length - failed, failed, failedNames);
       }
+      if (_b && typeof _b.backupCompleted === "function") _b.backupCompleted();
       const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
       setMessage(
         failed
@@ -840,6 +869,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
         _b.showBackupResult(out.length - failed, failed, failedNames);
       }
+      if (_b && typeof _b.backupCompleted === "function") _b.backupCompleted();
       const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
       setMessage(
         failed
@@ -1317,7 +1347,18 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
         <section className="card" style={{ margin: 16, padding: 16 }}>
           <h3>Daily schedule</h3>
-          <p>This only runs while this page is open. It runs once per day after the chosen time, including if the device was off at that time and Chrome is opened later.</p>
+          {useAndroidFolders ? (
+            <>
+              <p>At the chosen time, the app sends a notification: backup is pending. Tap the notification to open this page and start the backup for that day.</p>
+              <p>The time uses this phone's local clock. The backup does not start by itself when the app is closed. The notification still comes, and the backup starts when you tap it.</p>
+              <p>Open this page once after you install the app or restart the phone, so the reminder is scheduled again.</p>
+            </>
+          ) : (
+            <>
+              <p>This only runs while this page is open. It runs once per day after the chosen time, including if the device was off at that time and the browser is opened later.</p>
+              <p>The time uses this device's local clock. Auto-backup needs folder access in the browser (for example desktop Chrome). On mobile browsers, use the app for reminders or run the backup manually.</p>
+            </>
+          )}
           <label style={{ display: "block", marginBottom: 8 }}>
             <input type="checkbox" checked={autoEnabled} onChange={(e) => setAutoEnabled(e.target.checked)} /> Enable daily auto-backup
           </label>
@@ -1326,9 +1367,42 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             <input type="time" value={autoTime} onChange={(e) => setAutoTime(e.target.value)} style={{ marginLeft: 8 }} />
           </label>
           <p style={{ fontSize: 12, color: "#666" }}>Last auto-backup: {lastAutoRun || "never"}</p>
-          <p style={{ fontSize: 12, color: "#666" }}>
-            The time uses this device's local clock. Auto-backup works only in browsers that support folder access (such as desktop Chrome). On mobile, run the backup manually.
-          </p>
+          {useAndroidFolders && autoEnabled && notifPermission === "denied" ? (
+            <div className="error-box" style={{ marginBottom: 8 }}>
+              <p style={{ marginTop: 0 }}>Notifications are off for this app. The daily reminder cannot show until you allow notifications.</p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const b = getAndroidBridge();
+                  try {
+                    if (b && typeof b.requestNotificationPermission === "function") b.requestNotificationPermission();
+                  } catch {
+                    /* ignore */
+                  }
+                  window.setTimeout(refreshNotifPermission, 800);
+                  window.setTimeout(refreshNotifPermission, 2000);
+                }}
+              >
+                Allow notifications
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ marginLeft: 8 }}
+                onClick={() => {
+                  const b = getAndroidBridge();
+                  try {
+                    if (b && typeof b.openNotificationSettings === "function") b.openNotificationSettings();
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+              >
+                Open notification settings
+              </button>
+            </div>
+          ) : null}
           <button
             type="button"
             className="btn btn-primary"

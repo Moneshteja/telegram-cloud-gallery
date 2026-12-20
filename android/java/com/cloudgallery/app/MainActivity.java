@@ -23,6 +23,7 @@ import android.content.pm.PackageManager;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
@@ -837,6 +838,7 @@ public class MainActivity extends Activity {
         public void showBackupProgress(int done, int total, String current) {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
+            nm.cancel(BackupAlarmReceiver.NOTIF_ID);
             ensureBackupChannel(nm);
             String text = (total > 0)
                     ? (done + "/" + total + (current != null && !current.isEmpty() ? "  ·  " + current : ""))
@@ -849,6 +851,7 @@ public class MainActivity extends Activity {
         public void showBackupResult(int okCount, int failCount, String details) {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
+            nm.cancel(BackupAlarmReceiver.NOTIF_ID);
             ensureBackupChannel(nm);
             String title = (failCount == 0) ? "Backup complete" : "Backup finished with errors";
             String text = okCount + " sent, " + failCount + " failed.";
@@ -862,7 +865,70 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void clearBackupNotification() {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) nm.cancel(BACKUP_NOTIF_ID);
+            if (nm != null) {
+                nm.cancel(BACKUP_NOTIF_ID);
+                nm.cancel(BackupAlarmReceiver.NOTIF_ID);
+            }
+        }
+
+        // Called when a backup run finished. Removes the reminder and moves the alarm to tomorrow.
+        @JavascriptInterface
+        public void backupCompleted() {
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancel(BackupAlarmReceiver.NOTIF_ID);
+                BackupAlarmReceiver.scheduleAfterToday(MainActivity.this);
+            } catch (Exception ignored) { /* ignore */ }
+        }
+
+        // "granted" or "denied" for Android notifications.
+        @JavascriptInterface
+        public String getNotificationPermission() {
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    return checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                            ? "granted" : "denied";
+                }
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                return (nm == null || nm.areNotificationsEnabled()) ? "granted" : "denied";
+            } catch (Exception e) {
+                return "granted";
+            }
+        }
+
+        @JavascriptInterface
+        public void requestNotificationPermission() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            requestPermissions(new String[] { Manifest.permission.POST_NOTIFICATIONS }, 1003);
+                        } else {
+                            openNotificationSettings();
+                        }
+                    } catch (Exception ignored) { /* ignore */ }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openNotificationSettings() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                        i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                        startActivity(i);
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:" + getPackageName())));
+                        } catch (Exception ignored) { /* ignore */ }
+                    }
+                }
+            });
         }
 
         @JavascriptInterface

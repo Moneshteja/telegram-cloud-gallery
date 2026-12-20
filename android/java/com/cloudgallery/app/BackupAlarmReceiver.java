@@ -15,7 +15,7 @@ import java.util.Calendar;
 
 public class BackupAlarmReceiver extends BroadcastReceiver {
     private static final String CHANNEL_ID = "cg_backup_alarm";
-    private static final int NOTIF_ID = 7001;
+    static final int NOTIF_ID = 7001;
     private static final String PREFS = "cg_backup_alarm";
     private static final String KEY_TIME = "time";
     private static final String KEY_ENABLED = "enabled";
@@ -46,7 +46,7 @@ public class BackupAlarmReceiver extends BroadcastReceiver {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, false);
     }
 
-    private static long nextTriggerMillis(String time) {
+    private static long nextTriggerMillis(String time, boolean skipToday) {
         int h = 1;
         int m = 0;
         try {
@@ -64,7 +64,7 @@ public class BackupAlarmReceiver extends BroadcastReceiver {
         cal.set(Calendar.MINUTE, m);
         cal.set(Calendar.SECOND, 0);
         cal.set(Calendar.MILLISECOND, 0);
-        if (cal.getTimeInMillis() <= System.currentTimeMillis()) {
+        if (skipToday || cal.getTimeInMillis() <= System.currentTimeMillis()) {
             cal.add(Calendar.DAY_OF_YEAR, 1);
         }
         return cal.getTimeInMillis();
@@ -83,21 +83,37 @@ public class BackupAlarmReceiver extends BroadcastReceiver {
             if (am == null) return;
             SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
             String time = sp.getString(KEY_TIME, "01:00");
-            long at = nextTriggerMillis(time);
-            PendingIntent pi = pendingIntent(ctx);
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am.canScheduleExactAlarms()) {
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
-                } else {
-                    // Inexact alarm: no exact-alarm permission needed, and it still fires in Doze.
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
-                }
-            } catch (Exception e) {
-                try {
-                    am.set(AlarmManager.RTC_WAKEUP, at, pi);
-                } catch (Exception ignored) { /* ignore */ }
-            }
+            long at = nextTriggerMillis(time, false);
+            setAlarm(am, at, pendingIntent(ctx));
         } catch (Exception ignored) { /* ignore */ }
+    }
+
+    // The backup already ran today. Move the reminder to tomorrow's time.
+    public static void scheduleAfterToday(Context ctx) {
+        if (!isEnabled(ctx)) return;
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String time = sp.getString(KEY_TIME, "01:00");
+            long at = nextTriggerMillis(time, true);
+            setAlarm(am, at, pendingIntent(ctx));
+        } catch (Exception ignored) { /* ignore */ }
+    }
+
+    private static void setAlarm(AlarmManager am, long at, PendingIntent pi) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+            } else {
+                // Inexact alarm: no exact-alarm permission needed, and it still fires in Doze.
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+            }
+        } catch (Exception e) {
+            try {
+                am.set(AlarmManager.RTC_WAKEUP, at, pi);
+            } catch (Exception ignored) { /* ignore */ }
+        }
     }
 
     public static void cancel(Context ctx) {
@@ -134,7 +150,7 @@ public class BackupAlarmReceiver extends BroadcastReceiver {
                     b = new Notification.Builder(context);
                 }
                 b.setContentTitle("Telegram Cloud Gallery")
-                 .setContentText("Time to back up your folders. Tap to run the backup.")
+                 .setContentText("Daily backup is pending. Tap to start it now.")
                  .setSmallIcon(android.R.drawable.stat_sys_upload)
                  .setContentIntent(pi)
                  .setAutoCancel(true);

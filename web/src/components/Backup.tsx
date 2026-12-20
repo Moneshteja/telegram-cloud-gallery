@@ -21,7 +21,7 @@ type AndroidFile = { docId: string; name: string; relPath: string; size: number;
 function getAndroidBridge(): any | null {
   if (typeof window === "undefined") return null;
   const b = (window as any).AndroidGallery;
-  if (b && typeof b.pickBackupFolder === "function" && typeof b.listBackupFolders === "function") return b;
+  if (b && typeof b.listBackupFolders === "function" && typeof b.listBackupFolderFiles === "function") return b;
   return null;
 }
 
@@ -245,6 +245,17 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
   }, [autoEnabled, autoTime]);
+
+  // Keep the Android background service in sync with the auto-backup toggle.
+  useEffect(() => {
+    const b = getAndroidBridge();
+    if (!b || typeof b.setAutoBackupEnabled !== "function") return;
+    try {
+      b.setAutoBackupEnabled(autoEnabled);
+    } catch {
+      /* ignore */
+    }
+  }, [autoEnabled]);
 
   const refreshAndroidFolders = useCallback(() => {
     const b = getAndroidBridge();
@@ -524,6 +535,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setError("Folder selection is not available in this app.");
       return;
     }
+    if (typeof b.pickBackupFolder !== "function") {
+      setError("Folder selection is not available in this app.");
+      return;
+    }
     try {
       b.pickBackupFolder();
     } catch (e) {
@@ -710,12 +725,44 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setMessage(null);
     setResults([]);
     try {
+      // Make sure permission is granted before reading. On a user click we can
+      // ask for it here, so the user does not have to grant it separately.
+      let effectivePerms: string[];
+      if (!auto) {
+        const nextPerms = [...permissions];
+        while (nextPerms.length < folderHandles.length) nextPerms.push("prompt");
+        for (let i = 0; i < folderHandles.length; i += 1) {
+          const handle = folderHandles[i];
+          let perm = "prompt";
+          try {
+            perm = await handle.queryPermission({ mode: "readwrite" });
+          } catch {
+            perm = "prompt";
+          }
+          if (perm !== "granted") {
+            try {
+              perm = await handle.requestPermission({ mode: "readwrite" });
+            } catch {
+              perm = "prompt";
+            }
+          }
+          nextPerms[i] = perm || "prompt";
+        }
+        setPermissions(nextPerms);
+        effectivePerms = nextPerms;
+      } else {
+        effectivePerms = await Promise.all(
+          folderHandles.map(async (h, i) => {
+            try { return permissions[i] || (await h.queryPermission({ mode: "readwrite" })); }
+            catch { return "prompt"; }
+          }),
+        );
+      }
       const sent = loadSent();
       const allEntries: FileEntry[] = [];
       for (let i = 0; i < folderHandles.length; i += 1) {
         const handle = folderHandles[i];
-        const perm = permissions[i] || (await handle.queryPermission({ mode: "readwrite" }));
-        if (perm !== "granted") continue;
+        if ((effectivePerms[i] || "prompt") !== "granted") continue;
         allEntries.push(...(await collectFiles(handle)));
       }
       const entries = allEntries.filter((e) => !sent.has(fileSignature(e.file)));

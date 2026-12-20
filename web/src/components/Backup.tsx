@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Spinner from "../../../components/Spinner";
 import { backend } from "../backend";
 import { sendBackupFile } from "../account";
@@ -201,6 +201,19 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   });
   const [notifPermission, setNotifPermission] = useState("");
+  // Set when the page is opened from the daily backup reminder notification.
+  // The app opens ?view=backup on a reminder tap (older app builds) and may add autostart=1.
+  const [autoStartPending, setAutoStartPending] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("autostart") === "1") return true;
+      return params.get("view") === "backup" && !!getAndroidBridge();
+    } catch {
+      return false;
+    }
+  });
+  const autoStartRanRef = useRef(false);
 
   // Load bot status from this browser (the backup bot never goes to the server).
   async function fetchBotStatus(silent = false) {
@@ -944,6 +957,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     if (!autoEnabled) {
       return;
     }
+    if (autoStartPending) {
+      return;
+    }
     if (useAndroidFolders ? !androidFolders.length : !folderHandles.length || !supportsFsAccess) {
       notifyAndroidBackupIdle();
       return;
@@ -956,6 +972,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
     const check = async () => {
       if (cancelled) return;
+      // Do not run or mark an attempt while the app or tab is in the background.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       const now = new Date();
       const today = localDayKey(now);
       let lastRun: string | null = null;
@@ -990,11 +1008,61 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
     void check();
     const id = window.setInterval(() => void check(), 60000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void check();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [autoEnabled, autoTime, folderHandles, permissions, androidFolders, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
+  }, [autoEnabled, autoTime, autoStartPending, folderHandles, permissions, androidFolders, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
+
+  // Tapping the daily reminder opens the page with ?view=backup&autostart=1.
+  // Run today's backup as soon as the page and its data are ready.
+  useEffect(() => {
+    if (!autoStartPending || autoStartRanRef.current) return;
+    if (useAndroidFolders && !getAndroidBridge()) return;
+    if (busy) return;
+    if (useAndroidFolders ? !androidFolders.length : !folderHandles.length) return;
+    if (!autoReady) return;
+    if (mode === "bot" && !botStatus?.chat) return;
+    if (mode === "account" && !backupChatId) return;
+    autoStartRanRef.current = true;
+    setAutoStartPending(false);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("autostart");
+      window.history.replaceState(null, "", url.toString());
+    } catch {
+      /* ignore */
+    }
+    const today = localDayKey(new Date());
+    // A tap always retries today's backup, even if an earlier automatic try failed.
+    // If today's backup already finished, do nothing.
+    try {
+      if (localStorage.getItem("backup_last_run") === today) return;
+    } catch {
+      /* ignore */
+    }
+    try {
+      localStorage.setItem("backup_last_attempt", today);
+    } catch {
+      /* ignore */
+    }
+    void (async () => {
+      const ok = await runBackupAll(true);
+      if (ok) {
+        try {
+          localStorage.setItem("backup_last_run", today);
+        } catch {
+          /* ignore */
+        }
+        setLastAutoRun(today);
+      }
+    })();
+  }, [autoStartPending, busy, androidFolders, folderHandles, autoReady, mode, botStatus, backupChatId]);
 
   if (botLoading || accountLoading) {
     return (
@@ -1349,8 +1417,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           <h3>Daily schedule</h3>
           {useAndroidFolders ? (
             <>
-              <p>At the chosen time, the app sends a notification: backup is pending. Tap the notification to open this page and start the backup for that day.</p>
-              <p>The time uses this phone's local clock. The backup does not start by itself when the app is closed. The notification still comes, and the backup starts when you tap it.</p>
+              <p>At the chosen time, the app sends a notification: backup is pending. Tap the notification to open this page. The backup for that day then starts by itself.</p>
+              <p>The time uses this phone's local clock. The backup does not start by itself when the app is closed. The notification still comes. The backup starts when you tap the notification. The notification can be a few minutes late.</p>
               <p>Open this page once after you install the app or restart the phone, so the reminder is scheduled again.</p>
             </>
           ) : (

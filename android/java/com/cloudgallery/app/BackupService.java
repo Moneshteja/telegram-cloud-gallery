@@ -4,9 +4,13 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -23,36 +27,61 @@ import org.json.JSONArray;
 public class BackupService extends Service {
     private static final String CHANNEL_ID = "cg_backup";
     private static final int NOTIF_ID = 42;
+    private static final int JOB_ID = 9001;
 
     private static final String APP_HOST = "moneshteja.github.io";
     private static final String APP_PATH = "/telegram-cloud-gallery/";
     private static final String APP_URL = "https://" + APP_HOST + APP_PATH;
     private static final String BACKUP_URL = APP_URL + "?view=backup";
 
+    private static final long MAX_RUN_MS = 10 * 60 * 1000L;
+
     public static final String PREFS = "cg_backup_service";
     public static final String KEY_AUTO = "auto_backup_enabled";
 
     private WebView webView;
     private PowerManager.WakeLock wakeLock;
-    private Handler keepAliveHandler;
-    private Runnable keepAliveRunnable;
+    private Handler watchdogHandler;
+    private Runnable watchdogRunnable;
 
     public static void setAutoEnabled(Context ctx, boolean enabled) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO, enabled).apply();
-        Intent i = new Intent(ctx, BackupService.class);
         if (enabled) {
+            scheduleBackupJob(ctx);
+            Intent i = new Intent(ctx, BackupService.class);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 ctx.startForegroundService(i);
             } else {
                 ctx.startService(i);
             }
         } else {
-            ctx.stopService(i);
+            cancelBackupJob(ctx);
+            try { ctx.stopService(new Intent(ctx, BackupService.class)); } catch (Exception ignored) { /* ignore */ }
         }
     }
 
     public static boolean isAutoEnabled(Context ctx) {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO, false);
+    }
+
+    public static void scheduleBackupJob(Context ctx) {
+        JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+        if (js == null) return;
+        ComponentName cn = new ComponentName(ctx, BackupJobService.class);
+        JobInfo.Builder b = new JobInfo.Builder(JOB_ID, cn);
+        b.setPeriodic(15 * 60 * 1000L);
+        b.setPersisted(true);
+        b.setRequiresCharging(false);
+        b.setRequiresDeviceIdle(false);
+        b.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+        try { js.schedule(b.build()); } catch (Exception ignored) { /* ignore */ }
+    }
+
+    public static void cancelBackupJob(Context ctx) {
+        JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+        if (js != null) {
+            try { js.cancel(JOB_ID); } catch (Exception ignored) { /* ignore */ }
+        }
     }
 
     @Override
@@ -63,7 +92,7 @@ public class BackupService extends Service {
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "cg:backup");
             wakeLock.setReferenceCounted(false);
-            try { wakeLock.acquire(); } catch (Exception ignored) { /* ignore */ }
+            try { wakeLock.acquire(10 * 60 * 1000L); } catch (Exception ignored) { /* ignore */ }
         }
 
         webView = new WebView(getApplicationContext());
@@ -71,23 +100,32 @@ public class BackupService extends Service {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
-        webView.addJavascriptInterface(new Bridge(getApplicationContext()), "AndroidGallery");
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                String scheme = uri.getScheme();
+                String host = uri.getHost();
+                String path = uri.getPath();
+                if ("https".equalsIgnoreCase(scheme) && APP_HOST.equalsIgnoreCase(host)
+                        && path != null && (path.startsWith(APP_PATH)
+                        || path.equals(APP_PATH.substring(0, APP_PATH.length() - 1)))) {
+                    return false;
+                }
+                return true;
+            }
+        });
+        webView.addJavascriptInterface(new Bridge(getApplicationContext(), this), "AndroidGallery");
         webView.loadUrl(BACKUP_URL);
-        // Keep the page's JavaScript timers running while the app is in the background.
-        try { webView.onResume(); } catch (Exception ignored) { /* ignore */ }
-        try { webView.resumeTimers(); } catch (Exception ignored) { /* ignore */ }
-        keepAliveHandler = new Handler(Looper.getMainLooper());
-        keepAliveRunnable = new Runnable() {
+
+        watchdogHandler = new Handler(Looper.getMainLooper());
+        watchdogRunnable = new Runnable() {
             @Override
             public void run() {
-                if (webView == null) return;
-                try { webView.resumeTimers(); } catch (Exception ignored) { /* ignore */ }
-                try { webView.onResume(); } catch (Exception ignored) { /* ignore */ }
-                keepAliveHandler.postDelayed(this, 30000);
+                stopSelf();
             }
         };
-        keepAliveHandler.postDelayed(keepAliveRunnable, 60000);
+        watchdogHandler.postDelayed(watchdogRunnable, MAX_RUN_MS);
     }
 
     @Override
@@ -98,14 +136,14 @@ public class BackupService extends Service {
         } catch (Exception ignored) {
             /* permission missing; keep running without foreground if possible */
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         try {
-            if (keepAliveHandler != null && keepAliveRunnable != null) {
-                keepAliveHandler.removeCallbacks(keepAliveRunnable);
+            if (watchdogHandler != null && watchdogRunnable != null) {
+                watchdogHandler.removeCallbacks(watchdogRunnable);
             }
         } catch (Exception ignored) { /* ignore */ }
         try {
@@ -151,8 +189,9 @@ public class BackupService extends Service {
 
     private static class Bridge {
         private final Context ctx;
+        private final Service service;
 
-        Bridge(Context ctx) { this.ctx = ctx; }
+        Bridge(Context ctx, Service service) { this.ctx = ctx; this.service = service; }
 
         @JavascriptInterface
         public String listBackupFolders() {
@@ -192,6 +231,16 @@ public class BackupService extends Service {
         @JavascriptInterface
         public String deleteBackupFile(String folderId, String docId) {
             return BackupFiles.deleteFile(ctx, folderId, docId);
+        }
+
+        @JavascriptInterface
+        public void notifyBackupIdle() {
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    try { service.stopSelf(); } catch (Exception ignored) { /* ignore */ }
+                }
+            });
         }
 
         @JavascriptInterface

@@ -15,6 +15,16 @@ type UploadResult = { name: string; ok: boolean; error: string };
 type FileEntry = { file: File; parent: any; name: string };
 
 type BackupMode = "bot" | "account";
+type BackupAction = "delete" | "keep";
+
+// "delete" = back up and delete from this device (default). "keep" = only back up.
+function deleteAfterBackup(): boolean {
+  try {
+    return localStorage.getItem("backup_action") !== "keep";
+  } catch {
+    return true;
+  }
+}
 
 type AndroidFolder = { id: string; name: string };
 type AndroidFile = { docId: string; name: string; relPath: string; size: number; mtime: number; mime: string };
@@ -129,6 +139,23 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
   }, [mode]);
+
+  const [backupAction, setBackupAction] = useState<BackupAction>(() => {
+    if (typeof window === "undefined") return "delete";
+    try {
+      return localStorage.getItem("backup_action") === "keep" ? "keep" : "delete";
+    } catch {
+      return "delete";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("backup_action", backupAction);
+    } catch {
+      /* ignore */
+    }
+  }, [backupAction]);
 
   // Bot state
   const [botStatus, setBotStatus] = useState<BotStatus | null>(null);
@@ -730,7 +757,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         setMessage("No new files to back up. Everything was already sent.");
         return true;
       }
-      const deleteAfter = auto ? true : window.confirm(`Send ${entries.length} new files and delete them from this device after success?`);
+      const deleteAfter = deleteAfterBackup();
       const out: UploadResult[] = [];
       setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
       if (b && typeof b.showBackupProgress === "function") b.showBackupProgress(0, entries.length, entries[0].file.name);
@@ -852,7 +879,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         setBusy(false);
         return true;
       }
-      const deleteAfter = auto ? true : window.confirm(`Send ${entries.length} new files and delete them from this device after success?`);
+      const deleteAfter = deleteAfterBackup();
       const out: UploadResult[] = [];
       setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
 
@@ -1107,6 +1134,17 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           <label style={{ display: "block" }}>
             <input type="radio" name="backup-mode" checked={mode === "account"} onChange={() => setMode("account")} /> Account (files up to about 2 GB; your account must be able to post in the chat)
           </label>
+        </section>
+
+        <section className="card" style={{ margin: 16, padding: 16 }}>
+          <h3>After backup</h3>
+          <label style={{ display: "block", marginBottom: 4 }}>
+            <input type="radio" name="backup-action" checked={backupAction === "delete"} onChange={() => setBackupAction("delete")} /> Backup and delete: send files to Telegram, then delete them from this device
+          </label>
+          <label style={{ display: "block" }}>
+            <input type="radio" name="backup-action" checked={backupAction === "keep"} onChange={() => setBackupAction("keep")} /> Only backup: send files to Telegram and keep them on this device
+          </label>
+          <p style={{ fontSize: 12, color: "#666", marginTop: 8 }}>This choice is used by "Back up now", "Trigger backup now" and the daily auto-backup.</p>
         </section>
 
         {mode === "bot" ? (

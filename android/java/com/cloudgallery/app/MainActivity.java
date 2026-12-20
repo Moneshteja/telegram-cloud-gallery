@@ -67,9 +67,6 @@ public class MainActivity extends Activity {
     private final Map<String, InputStream> readStreams = new HashMap<>();
     private int nextReadId = 0;
 
-    // Added to the page after it loads. Clicks on <a download> links are sent
-    // to the AndroidGallery bridge in base64 chunks, because Android WebView
-    // does not download blob: links or streamed links on its own.
     private static final String DOWNLOAD_SHIM =
             "(function(){if(window.__tgDl)return;window.__tgDl=true;" +
             "function b64(u8){var s='',CH=0x8000;for(var i=0;i<u8.length;i+=CH){s+=String.fromCharCode.apply(null,u8.subarray(i,i+CH));}return btoa(s);}" +
@@ -112,7 +109,6 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 if (isAppUrl(uri)) return false;
-                // Links to other sites (for example my.telegram.org) open in the phone browser.
                 openExternal(uri);
                 return true;
             }
@@ -165,6 +161,10 @@ public class MainActivity extends Activity {
         });
 
         webView.loadUrl(APP_URL);
+
+        if (BackupService.isAutoEnabled(this)) {
+            BackupService.setAutoEnabled(this, true);
+        }
     }
 
     private boolean isAppUrl(Uri uri) {
@@ -303,8 +303,6 @@ public class MainActivity extends Activity {
         }
         super.onDestroy();
     }
-
-    /* ---------------- backup folder access (Storage Access Framework) ---------------- */
 
     private String treeDisplayName(Uri treeUri) {
         Cursor c = null;
@@ -470,7 +468,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Methods exposed to the page as window.AndroidGallery. */
     private class Bridge {
         @JavascriptInterface
         public String beginSave(String name, String mime) {
@@ -698,6 +695,31 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 return e.getMessage() == null ? "Could not delete the file." : e.getMessage();
             }
+        }
+
+        @JavascriptInterface
+        public void setAutoBackupEnabled(boolean enabled) {
+            BackupService.setAutoEnabled(MainActivity.this, enabled);
+        }
+
+        @JavascriptInterface
+        public boolean isAutoBackupEnabled() {
+            return BackupService.isAutoEnabled(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void startBackgroundBackup() {
+            BackupService.setAutoEnabled(MainActivity.this, true);
+        }
+
+        @JavascriptInterface
+        public void stopBackgroundBackup() {
+            BackupService.setAutoEnabled(MainActivity.this, false);
+        }
+
+        @JavascriptInterface
+        public void notifyBackupIdle() {
+            /* no-op in the foreground app */
         }
 
         @JavascriptInterface

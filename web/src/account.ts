@@ -14,6 +14,16 @@ const PAGE_SIZE = MEDIA_PAGE_SIZE;
 const DB_NAME = "cloud-gallery-account";
 const DB_VERSION = 3;
 
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new AppError("TIMEOUT", message, 408)), ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
 type SyncState = { key: string; accountId: string; chatId: string; nextOffset: number; done: boolean; topId: number };
 
 type Account = {
@@ -1821,50 +1831,78 @@ const accountBackend: Backend & {
     const pending = accountOrder.map((id) => accounts.get(id)).find((a) => a && a.loginClient);
     if (!pending || !pending.loginClient) throw new AppError("NOT_CONNECTED", "Start login again.", 400);
     const c = pending.loginClient;
-    try {
-      const auth = await c.invoke(new Api.auth.SignIn({
-        phoneNumber: pending.loginPhone,
-        phoneCodeHash: pending.loginHash,
-        phoneCode: code.trim(),
-      }));
-      if (auth instanceof Api.auth.Authorization) {
-        pending.me = auth.user;
-        pending.client = c;
-        pending.session = String(c.session.save());
-        pending.user = toUserInfo(auth.user);
-        // rename from pending to real id
-        const realId = String(auth.user.id);
-        accounts.delete(pending.id);
-        const idx = accountOrder.indexOf(pending.id);
-        if (idx >= 0) accountOrder[idx] = realId;
-        pending.id = realId;
-        accounts.set(realId, pending);
-        pending.loginClient = null;
-        saveAccountsToStorage();
-        return { needsPassword: false };
+    const run = async () => {
+      try {
+        const auth = await c.invoke(new Api.auth.SignIn({
+          phoneNumber: pending.loginPhone,
+          phoneCodeHash: pending.loginHash,
+          phoneCode: code.trim(),
+        }));
+        if (auth instanceof Api.auth.Authorization) {
+          pending.me = auth.user;
+          pending.client = c;
+          pending.session = String(c.session.save());
+          pending.user = toUserInfo(auth.user);
+          // rename from pending to real id
+          const realId = String(auth.user.id);
+          accounts.delete(pending.id);
+          const idx = accountOrder.indexOf(pending.id);
+          if (idx >= 0) accountOrder[idx] = realId;
+          pending.id = realId;
+          accounts.set(realId, pending);
+          pending.loginClient = null;
+          saveAccountsToStorage();
+          return { needsPassword: false };
+        }
+        throw new AppError("LOGIN_FAILED", "Telegram did not complete the login. Try again.", 400);
+      } catch (e: any) {
+        if (e?.errorMessage === "SESSION_PASSWORD_NEEDED" || e?.message?.includes("SESSION_PASSWORD_NEEDED")) {
+          pending.needsPassword = true;
+          try {
+            const pwd = await c.invoke(new Api.account.GetPassword());
+            pending.passwordHint = (pwd as any)?.hint || "";
+          } catch { /* ignore */ }
+          return { needsPassword: true, hint: pending.passwordHint };
+        }
+        throw new AppError("LOGIN_FAILED", e?.message || "The code is not valid. Try again.", 400);
       }
-      throw new AppError("LOGIN_FAILED", "Telegram did not complete the login. Try again.", 400);
-    } catch (e: any) {
-      if (e?.errorMessage === "SESSION_PASSWORD_NEEDED" || e?.message?.includes("SESSION_PASSWORD_NEEDED")) {
-        pending.needsPassword = true;
-        try {
-          const pwd = await c.invoke(new Api.account.GetPassword());
-          pending.passwordHint = (pwd as any)?.hint || "";
-        } catch { /* ignore */ }
-        return { needsPassword: true, hint: pending.passwordHint };
-      }
-      throw new AppError("LOGIN_FAILED", e?.message || "The code is not valid. Try again.", 400);
-    }
+    };
+    return withTimeout(run(), 30000, "Login took too long. Check the code and try again.");
   },
 
   async submitPassword(password: string): Promise<void> {
     const pending = accountOrder.map((id) => accounts.get(id)).find((a) => a && a.loginClient);
     if (!pending || !pending.loginClient) throw new AppError("NOT_CONNECTED", "Start login again.", 400);
     const c = pending.loginClient;
-    const user = await c.signInWithPassword({ apiId: API_ID, apiHash: API_HASH }, {
-      password: async () => password,
-      onError: async () => false,
-    });
+    let capturedError: any = null;
+    const run = async () => {
+      try {
+        const user = await c.signInWithPassword({ apiId: API_ID, apiHash: API_HASH }, {
+          password: async () => password,
+          onError: async (err: any) => {
+            capturedError = err;
+            return true; // stop the retry loop
+          },
+        });
+        return user;
+      } catch (e: any) {
+        if (capturedError) throw capturedError;
+        throw e;
+      }
+    };
+    let user: any;
+    try {
+      user = await withTimeout(run(), 30000, "Login took too long. Check your 2-step password and try again.");
+    } catch (e: any) {
+      const msg = e?.errorMessage || e?.message || "";
+      if (/PASSWORD_HASH_INVALID|wrong password/i.test(msg)) {
+        throw new AppError("LOGIN_FAILED", "The 2-step password is wrong. Try again.", 400);
+      }
+      if (/AUTH_USER_CANCEL/i.test(msg)) {
+        throw new AppError("LOGIN_FAILED", capturedError?.errorMessage || capturedError?.message || "The 2-step password is wrong. Try again.", 400);
+      }
+      throw new AppError("LOGIN_FAILED", msg || "Could not sign in. Try again.", 400);
+    }
     pending.me = user;
     pending.client = c;
     pending.session = String(c.session.save());

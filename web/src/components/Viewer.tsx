@@ -295,8 +295,10 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
       // Lift that cap while we download the whole file, then restore the position.
       const v = videoRef.current;
       const savedPlayback = v ? v.currentTime : 0;
-      setPlaybackTime(1e9);
+      // Set the guard first, so the 500 ms interval / onTimeUpdate cannot reset
+      // the cap before the lift happens. Then force the cap up to the whole file.
       nativeDownloadingRef.current = true;
+      setPlaybackTime(1e9, true);
       let u8: Uint8Array;
       try {
         const startedAt = Date.now();

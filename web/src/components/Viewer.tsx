@@ -17,6 +17,7 @@ type Props = {
   onNeedMore?: () => void;
 };
 
+// Remember where each video was left, so opening it again continues from there.
 const POSITIONS_KEY = "cg_tg_positions";
 const RESUME_MIN_SECONDS = 3;
 const RESUME_END_GUARD_SECONDS = 5;
@@ -38,6 +39,7 @@ function readPositions(): Record<string, number> {
 function loadPosition(item: MediaItem): number {
   const saved = Number(readPositions()[positionKey(item)] || 0);
   if (!Number.isFinite(saved) || saved < RESUME_MIN_SECONDS) return 0;
+  // Near the end means the video was watched: start again from the beginning.
   if (item.duration && saved >= item.duration - RESUME_END_GUARD_SECONDS) return 0;
   return saved;
 }
@@ -57,6 +59,7 @@ function savePosition(item: MediaItem, seconds: number | null): void {
     } else {
       map[key] = Math.floor(seconds);
       const keys = Object.keys(map);
+      // Keep the list small: drop the oldest entries first.
       for (let i = 0; i < keys.length - 300; i++) delete map[keys[i]];
     }
     localStorage.setItem(POSITIONS_KEY, JSON.stringify(map));
@@ -100,6 +103,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   const lastTapRef = useRef(0);
   const singleTapTimerRef = useRef<number | null>(null);
 
+  // Custom video player state.
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
@@ -231,6 +235,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     setRate(r);
   }
   async function toggleFullscreen() {
+    // Exit either fullscreen mode.
     if (pseudoFullscreen || document.fullscreenElement) {
       setPseudoFullscreen(false);
       if (document.fullscreenElement) {
@@ -240,6 +245,8 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     }
     const c = containerRef.current;
     if (!c) return;
+    // Prefer the real Fullscreen API: it hides the browser bar and follows
+    // rotation on phones. Fall back to a fixed layer where it is unavailable.
     if (typeof c.requestFullscreen === "function") {
       try {
         await c.requestFullscreen();
@@ -277,13 +284,40 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     if (nativeVideoSaving) return;
     setNativeVideoSaving(true);
     setNotice(null);
+    let nativeId: string | null = null;
     try {
-      const res = await fetch(fileUrl);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buf = await res.arrayBuffer();
-      const u8 = new Uint8Array(buf);
+      // Account videos load through a capped range stream, so fetching that URL
+      // as one file hangs. Download the full file directly from Telegram instead.
+      let u8: Uint8Array;
+      const isAccountVideo = !(item.accountId && String(item.accountId).startsWith("bot:"));
+      if (isAccountVideo && typeof backend.streamFile === "function") {
+        const parts: Uint8Array[] = [];
+        let loaded = 0;
+        const writer = {
+          write(data: any) {
+            const chunk = data instanceof Uint8Array ? data : new Uint8Array(data);
+            parts.push(chunk.slice());
+            loaded += chunk.length;
+            return Promise.resolve();
+          },
+          close() { return Promise.resolve(); },
+          abort() { return Promise.resolve(); },
+        };
+        await backend.streamFile(item, writer);
+        if (loaded <= 0) throw new Error("Telegram returned an empty file.");
+        u8 = new Uint8Array(loaded);
+        let off = 0;
+        for (const p of parts) { u8.set(p, off); off += p.length; }
+      } else {
+        const res = await fetch(fileUrl);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = await res.arrayBuffer();
+        u8 = new Uint8Array(buf);
+      }
+      if (u8.length === 0) throw new Error("Telegram returned an empty file.");
       const id = G.beginNativeVideo(fileNameOf(item), item.mime || "video/mp4");
       if (typeof id === "string" && id.indexOf("ERR:") === 0) throw new Error(id.slice(4));
+      nativeId = String(id);
       const toB64 = (bytes: Uint8Array) => {
         let s = "";
         const CH = 0x8000;
@@ -302,12 +336,14 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
       if (e) throw new Error(String(e));
       setNotice("Opening the native player (audio tracks available there).");
     } catch (e) {
-      try { if (typeof G.abortNativeVideo === "function") G.abortNativeVideo("NV0"); } catch { /* ignore */ }
+      if (nativeId) { try { G.abortNativeVideo(nativeId); } catch { /* ignore */ } }
       setNotice(e instanceof Error ? e.message : "Could not open the native player.");
     } finally {
       setNativeVideoSaving(false);
     }
   }
+  // Pointer events cover touch, pen and mouse drags. The container captures the
+  // pointer, so the swipe keeps working when the finger leaves the video area.
   function onVideoPointerDown(e: PointerEvent<HTMLDivElement>) {
     if (!item || item.kind !== "video") return;
     if (locked) return;
@@ -365,6 +401,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     const dx = e.clientX - g.startX;
     const dy = e.clientY - g.startY;
     if (g.mode === "pending") {
+      // A tap toggles the controls; a quick second tap pauses or plays.
       if (Date.now() - g.startTime < 400 && Math.abs(dx) < 12 && Math.abs(dy) < 12) {
         const now = Date.now();
         if (now - lastTapRef.current < 300) {
@@ -397,6 +434,8 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   function onVideoPointerCancel(e: PointerEvent<HTMLDivElement>) {
     if (gestureRef.current?.pointerId === e.pointerId) gestureRef.current = null;
   }
+
+  // Drag the seek bar: the play position follows the finger and the time shows.
   function seekToClientX(clientX: number) {
     const el = progressRef.current;
     const v = videoRef.current;
@@ -430,6 +469,9 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
     e.stopPropagation();
   }
+
+  // Load the file URL only when the item is opened. Account videos use a range
+  // stream URL, so the video starts before the full file is downloaded.
   useEffect(() => {
     setLoaded(false);
     setMediaError(null);
@@ -486,6 +528,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     };
   }, [item?.id, reloadKey]);
 
+  // Release the audio boost graph when the video element is replaced or closed.
   useEffect(() => {
     return () => {
       const ctx = audioCtxRef.current;
@@ -497,6 +540,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     };
   }, [item?.id, reloadKey]);
 
+  // Save the position when the page is closed or put away while the video is open.
   useEffect(() => {
     if (!item || item.kind !== "video") return;
     const onHide = () => {
@@ -507,6 +551,8 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     return () => window.removeEventListener("pagehide", onHide);
   }, [item]);
 
+  // Keep the stream informed of the play position, so the look-ahead cap follows
+  // playback even if timeupdate events are late or missing.
   useEffect(() => {
     if (!item || item.kind !== "video") return;
     const timer = window.setInterval(() => {
@@ -516,6 +562,8 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     return () => window.clearInterval(timer);
   }, [item]);
 
+  // If the first picture of a video never arrives, say so instead of spinning forever.
+  // Download progress restarts the wait, so a slow full download is not cut off.
   useEffect(() => {
     if (!item || item.kind !== "video" || loaded || mediaError) return;
     const timer = window.setTimeout(() => {
@@ -545,7 +593,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
           break;
         case "ArrowLeft":
           e.preventDefault();
-          v.currentTime = Math.max(0, v.currentTime - (e.shiftKey ? 10 : 5));
+          v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime - (e.shiftKey ? 10 : 5)));
           break;
         case "ArrowRight":
           e.preventDefault();
@@ -601,6 +649,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     if (item && index >= items.length - 3) onNeedMore?.();
   }, [index, items.length, item, onNeedMore]);
 
+  // Auto-hide the controls while the video plays.
   useEffect(() => {
     if (!item || item.kind !== "video") return;
     const c = containerRef.current;
@@ -624,12 +673,14 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     };
   }, [item, fileUrl, locked]);
 
+  // Track fullscreen state.
   useEffect(() => {
     function onChange() { setFullscreen(!!document.fullscreenElement); }
     document.addEventListener("fullscreenchange", onChange);
     return () => document.removeEventListener("fullscreenchange", onChange);
   }, []);
 
+  // Keep the page from scrolling behind the fixed player, and re-fit on rotation.
   useEffect(() => {
     if (!pseudoFullscreen) return;
     const previous = document.body.style.overflow;
@@ -644,6 +695,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     };
   }, [pseudoFullscreen]);
 
+  // Sync audio tracks when the browser exposes them.
   useEffect(() => {
     if (!item || item.kind !== "video") return;
     const v = videoRef.current;
@@ -666,6 +718,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     return () => { window.clearInterval(timer); window.clearTimeout(stop); };
   }, [item, fileUrl, reloadKey]);
 
+  // Track PiP state.
   useEffect(() => {
     const v = videoRef.current;
     if (!v || item?.kind !== "video") return;
@@ -679,6 +732,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     };
   }, [item, fileUrl]);
 
+  // Close menus when clicking outside them.
   useEffect(() => {
     if (!showTrackMenu && !showSpeedMenu) return;
     function onDocClick(e: MouseEvent) {
@@ -697,6 +751,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     const v = videoRef.current;
     if (!v) return;
     setStreamPlaybackTime(v.currentTime);
+    // Save the position about once a second while the video plays.
     const now = Date.now();
     if (item.kind === "video" && v.currentTime > 0.5 && now - lastSavedRef.current > 1000) {
       lastSavedRef.current = now;

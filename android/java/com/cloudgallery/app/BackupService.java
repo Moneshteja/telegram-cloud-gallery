@@ -15,7 +15,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
@@ -40,7 +39,6 @@ public class BackupService extends Service {
     public static final String KEY_AUTO = "auto_backup_enabled";
 
     private WebView webView;
-    private PowerManager.WakeLock wakeLock;
     private Handler watchdogHandler;
     private Runnable watchdogRunnable;
 
@@ -70,7 +68,6 @@ public class BackupService extends Service {
         ComponentName cn = new ComponentName(ctx, BackupJobService.class);
         JobInfo.Builder b = new JobInfo.Builder(JOB_ID, cn);
         b.setPeriodic(15 * 60 * 1000L);
-        b.setPersisted(true);
         b.setRequiresCharging(false);
         b.setRequiresDeviceIdle(false);
         b.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
@@ -88,12 +85,6 @@ public class BackupService extends Service {
     public void onCreate() {
         super.onCreate();
         createChannel();
-        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-        if (pm != null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "cg:backup");
-            wakeLock.setReferenceCounted(false);
-            try { wakeLock.acquire(10 * 60 * 1000L); } catch (Exception ignored) { /* ignore */ }
-        }
 
         webView = new WebView(getApplicationContext());
         WebSettings s = webView.getSettings();
@@ -152,9 +143,6 @@ public class BackupService extends Service {
                 webView.destroy();
                 webView = null;
             }
-        } catch (Exception ignored) { /* ignore */ }
-        try {
-            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Exception ignored) { /* ignore */ }
         super.onDestroy();
     }

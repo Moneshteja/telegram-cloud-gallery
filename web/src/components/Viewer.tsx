@@ -286,33 +286,19 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     setNotice(null);
     let nativeId: string | null = null;
     try {
-      // Account videos load through a capped range stream, so fetching that URL
-      // as one file hangs. Download the full file directly from Telegram instead.
+      // The video stream caps how far ahead it sends based on playback position.
+      // Lift that cap while we download the whole file, then restore the position.
+      const v = videoRef.current;
+      const savedPlayback = v ? v.currentTime : 0;
+      setStreamPlaybackTime(1e9);
       let u8: Uint8Array;
-      const isAccountVideo = !(item.accountId && String(item.accountId).startsWith("bot:"));
-      if (isAccountVideo && typeof backend.streamFile === "function") {
-        const parts: Uint8Array[] = [];
-        let loaded = 0;
-        const writer = {
-          write(data: any) {
-            const chunk = data instanceof Uint8Array ? data : new Uint8Array(data);
-            parts.push(chunk.slice());
-            loaded += chunk.length;
-            return Promise.resolve();
-          },
-          close() { return Promise.resolve(); },
-          abort() { return Promise.resolve(); },
-        };
-        await backend.streamFile(item, writer);
-        if (loaded <= 0) throw new Error("Telegram returned an empty file.");
-        u8 = new Uint8Array(loaded);
-        let off = 0;
-        for (const p of parts) { u8.set(p, off); off += p.length; }
-      } else {
+      try {
         const res = await fetch(fileUrl);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const buf = await res.arrayBuffer();
         u8 = new Uint8Array(buf);
+      } finally {
+        setStreamPlaybackTime(savedPlayback || 0);
       }
       if (u8.length === 0) throw new Error("Telegram returned an empty file.");
       const id = G.beginNativeVideo(fileNameOf(item), item.mime || "video/mp4");
@@ -593,7 +579,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
           break;
         case "ArrowLeft":
           e.preventDefault();
-          v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime - (e.shiftKey ? 10 : 5)));
+          v.currentTime = Math.max(0, v.currentTime - (e.shiftKey ? 10 : 5));
           break;
         case "ArrowRight":
           e.preventDefault();

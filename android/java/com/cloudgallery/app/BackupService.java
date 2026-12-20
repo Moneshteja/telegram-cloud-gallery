@@ -74,15 +74,15 @@ public class BackupService extends Service {
         webView.addJavascriptInterface(new Bridge(getApplicationContext()), "AndroidGallery");
         webView.setWebViewClient(new WebViewClient());
         webView.loadUrl(BACKUP_URL);
+        // Keep the page's JavaScript timers running while the app is in the background.
         try { webView.onResume(); } catch (Exception ignored) { /* ignore */ }
-        try { WebView.resumeTimers(); } catch (Exception ignored) { /* ignore */ }
+        try { webView.resumeTimers(); } catch (Exception ignored) { /* ignore */ }
         keepAliveHandler = new Handler(Looper.getMainLooper());
         keepAliveRunnable = new Runnable() {
             @Override
             public void run() {
                 if (webView == null) return;
                 try { webView.resumeTimers(); } catch (Exception ignored) { /* ignore */ }
-                try { WebView.resumeTimers(); } catch (Exception ignored) { /* ignore */ }
                 try { webView.onResume(); } catch (Exception ignored) { /* ignore */ }
                 keepAliveHandler.postDelayed(this, 30000);
             }

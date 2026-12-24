@@ -24,6 +24,17 @@ const RESUME_END_GUARD_SECONDS = 5;
 const MAX_VOLUME = 4;
 const MIN_BRIGHTNESS = 0.2;
 const MAX_BRIGHTNESS = 1.5;
+type OrientationLock = "auto" | "portrait" | "landscape";
+const ORIENTATION_KEY = "vp_orientation_lock";
+function readOrientationLock(): OrientationLock {
+  try {
+    const v = localStorage.getItem(ORIENTATION_KEY);
+    if (v === "portrait" || v === "landscape") return v;
+  } catch {
+    /* ignore */
+  }
+  return "auto";
+}
 function positionKey(item: MediaItem): string {
   return `${item.accountId || ""}:${item.chatId || ""}:${item.messageId}`;
 }
@@ -129,6 +140,8 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showViewMenu, setShowViewMenu] = useState(false);
   const [locked, setLocked] = useState(false);
+  const [orientationLock, setOrientationLock] = useState<OrientationLock>(readOrientationLock);
+  const [showRotateMenu, setShowRotateMenu] = useState(false);
   const nativeDownloadingRef = useRef(false);
 
   const go = useCallback(
@@ -256,6 +269,36 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
       } catch { /* fall through to the fixed layer */ }
     }
     setPseudoFullscreen(true);
+  }
+  async function applyOrientationLock(mode: OrientationLock) {
+    setOrientationLock(mode);
+    setShowRotateMenu(false);
+    try { localStorage.setItem(ORIENTATION_KEY, mode); } catch { /* ignore */ }
+    const label = mode === "auto" ? "Auto rotation" : mode === "portrait" ? "Rotation locked: portrait" : "Rotation locked: landscape";
+    const bridge = (window as any).AndroidGallery;
+    if (bridge && typeof bridge.setScreenOrientation === "function") {
+      try { bridge.setScreenOrientation(mode); } catch { /* ignore */ }
+      showHud(label);
+      return;
+    }
+    if (mode === "auto") {
+      try { (screen.orientation as any)?.unlock?.(); } catch { /* ignore */ }
+      showHud(label);
+      return;
+    }
+    // Browsers allow a rotation lock only in full screen. Enter it if needed.
+    if (!document.fullscreenElement && !pseudoFullscreen) {
+      await toggleFullscreen();
+    }
+    const so = (screen as any).orientation;
+    if (so && typeof so.lock === "function") {
+      try {
+        await so.lock(mode);
+        showHud(label);
+        return;
+      } catch { /* fall through */ }
+    }
+    showHud("Rotation lock is not supported in this browser. Use the phone app.");
   }
   async function togglePip() {
     const v = videoRef.current;
@@ -707,6 +750,23 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     return () => document.removeEventListener("fullscreenchange", onChange);
   }, []);
 
+  // Apply the saved rotation lock when a video opens; release it when the player closes.
+  useEffect(() => {
+    if (!item || item.kind !== "video") return;
+    const bridge = (window as any).AndroidGallery;
+    if (bridge && typeof bridge.setScreenOrientation === "function") {
+      try { bridge.setScreenOrientation(orientationLock); } catch { /* ignore */ }
+    }
+    return () => {
+      const bb = (window as any).AndroidGallery;
+      if (bb && typeof bb.setScreenOrientation === "function") {
+        try { bb.setScreenOrientation("auto"); } catch { /* ignore */ }
+      }
+      try { (screen.orientation as any)?.unlock?.(); } catch { /* ignore */ }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.id, item?.kind]);
+
   // Keep the page from scrolling behind the fixed player, and re-fit on rotation.
   useEffect(() => {
     if (!pseudoFullscreen) return;
@@ -761,16 +821,18 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
 
   // Close menus when clicking outside them.
   useEffect(() => {
-    if (!showTrackMenu && !showSpeedMenu) return;
+    if (!showTrackMenu && !showSpeedMenu && !showViewMenu && !showRotateMenu) return;
     function onDocClick(e: MouseEvent) {
       const t = e.target as HTMLElement | null;
       if (t && (t.closest(".vp-menu-wrap") || t.closest(".vp-menu"))) return;
       setShowTrackMenu(false);
       setShowSpeedMenu(false);
+      setShowViewMenu(false);
+      setShowRotateMenu(false);
     }
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
-  }, [showTrackMenu, showSpeedMenu]);
+  }, [showTrackMenu, showSpeedMenu, showViewMenu, showRotateMenu]);
 
   if (!item) return null;
 
@@ -980,8 +1042,18 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                   <div className="vp-hint">Swipe left / right to seek · Swipe up on the left for brightness · Swipe up on the right for volume</div>
                   <div className="vp-topbar">
                     <div className="vp-spacer" />
+                    <div className="vp-menu-wrap">
+                      <button type="button" className={`vp-btn ${orientationLock !== "auto" ? "active" : ""}`} onClick={() => { setShowRotateMenu((s) => !s); setShowTrackMenu(false); setShowSpeedMenu(false); setShowViewMenu(false); }} disabled={locked} title="Screen rotation lock">Rotate: {orientationLock === "auto" ? "Auto" : orientationLock === "portrait" ? "Portrait" : "Landscape"}</button>
+                      {showRotateMenu ? (
+                        <div className="vp-menu">
+                          <button type="button" className={orientationLock === "auto" ? "vp-menu-item active" : "vp-menu-item"} onClick={() => void applyOrientationLock("auto")}>Auto rotation</button>
+                          <button type="button" className={orientationLock === "landscape" ? "vp-menu-item active" : "vp-menu-item"} onClick={() => void applyOrientationLock("landscape")}>Lock landscape</button>
+                          <button type="button" className={orientationLock === "portrait" ? "vp-menu-item active" : "vp-menu-item"} onClick={() => void applyOrientationLock("portrait")}>Lock portrait</button>
+                        </div>
+                      ) : null}
+                    </div>
                     <button type="button" className="vp-btn" onClick={() => setShowControls(false)} disabled={locked} title="Hide controls">Hide</button>
-                    <button type="button" className={`vp-btn ${locked ? "active" : ""}`} onClick={() => setLocked((l) => { const next = !l; if (next) { setShowControls(true); setShowTrackMenu(false); setShowSpeedMenu(false); setShowViewMenu(false); } return next; })} title="Lock controls (keep them on screen)">{locked ? "Locked" : "Lock"}</button>
+                    <button type="button" className={`vp-btn ${locked ? "active" : ""}`} onClick={() => setLocked((l) => { const next = !l; if (next) { setShowControls(true); setShowTrackMenu(false); setShowSpeedMenu(false); setShowViewMenu(false); setShowRotateMenu(false); } return next; })} title="Lock controls (keep them on screen)">{locked ? "Locked" : "Lock"}</button>
                     <button type="button" className="vp-btn" onClick={() => void togglePip()} disabled={!document.pictureInPictureEnabled || locked} title="Picture in picture">PiP</button>
                     <button type="button" className="vp-btn" onClick={() => void toggleFullscreen()} disabled={locked} title="Full screen (f)">{fullscreen || pseudoFullscreen ? "Exit" : "Full"}</button>
                   </div>
@@ -1025,7 +1097,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       />
                       <button type="button" className="vp-btn" onClick={toggleMute} disabled={locked} title="Mute (m)">{muted || volume === 0 ? "Mute" : "Vol"}</button>
                       <div className="vp-menu-wrap">
-                        <button type="button" className="vp-btn" onClick={() => { setShowSpeedMenu((s) => !s); setShowTrackMenu(false); }} disabled={locked} title="Speed">{rate}x</button>
+                        <button type="button" className="vp-btn" onClick={() => { setShowSpeedMenu((s) => !s); setShowTrackMenu(false); setShowViewMenu(false); setShowRotateMenu(false); }} disabled={locked} title="Speed">{rate}x</button>
                         {showSpeedMenu ? (
                           <div className="vp-menu">
                             {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
@@ -1040,7 +1112,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       <button type="button" className="vp-btn" onClick={zoomIn} disabled={locked} title="Zoom in">+</button>
                       <button type="button" className="vp-btn" onClick={zoomReset} disabled={locked} title="Reset zoom">Reset</button>
                       <div className="vp-menu-wrap">
-                        <button type="button" className="vp-btn" onClick={() => { setShowViewMenu((s) => !s); setShowSpeedMenu(false); setShowTrackMenu(false); }} disabled={locked} title="View mode">View</button>
+                        <button type="button" className="vp-btn" onClick={() => { setShowViewMenu((s) => !s); setShowSpeedMenu(false); setShowTrackMenu(false); setShowRotateMenu(false); }} disabled={locked} title="View mode">View</button>
                         {showViewMenu ? (
                           <div className="vp-menu">
                             {[
@@ -1063,7 +1135,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       {!(window as any).AndroidGallery?.beginNativeVideo ? (
                       <div className="vp-menu-wrap">
                         <button type="button" className="vp-btn" onClick={() => {
-                          setShowTrackMenu((s) => !s); setShowSpeedMenu(false);
+                          setShowTrackMenu((s) => !s); setShowSpeedMenu(false); setShowViewMenu(false); setShowRotateMenu(false);
                         }} disabled={locked} title="Audio tracks">Audio</button>
                         {showTrackMenu ? (
                           <div className="vp-menu">

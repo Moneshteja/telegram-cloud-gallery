@@ -18,6 +18,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 
 import android.os.Environment;
@@ -927,6 +928,24 @@ public class MainActivity extends Activity {
                                     Uri.parse("package:" + getPackageName())));
                         } catch (Exception ignored) { /* ignore */ }
                     }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setScreenOrientation(final String mode) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if ("portrait".equals(mode)) {
+                            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+                        } else if ("landscape".equals(mode)) {
+                            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                        } else {
+                            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                        }
+                    } catch (Exception ignored) { /* ignore */ }
                 }
             });
         }

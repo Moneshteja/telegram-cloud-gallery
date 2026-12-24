@@ -240,6 +240,11 @@
   overflow-y: auto;
 }
 
+.vp-topbar .vp-menu {
+  top: 110%;
+  bottom: auto;
+}
+
 .vp-menu-item {
   background: transparent;
   color: #fff;

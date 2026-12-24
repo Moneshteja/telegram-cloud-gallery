@@ -104,6 +104,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     startBrightness: number;
     rect: DOMRect;
   } | null>(null);
+  const lockedTapRef = useRef<{ pointerId: number; startX: number; startY: number; startTime: number } | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const progressRef = useRef<HTMLDivElement | null>(null);
@@ -162,12 +163,23 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   }
   function revealControls() {
     setShowControls(true);
-    if (locked) return;
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
     hideTimerRef.current = window.setTimeout(() => {
       const v = videoRef.current;
       if (v && !v.paused) setShowControls(false);
     }, 6000);
+  }
+  function toggleLock() {
+    const next = !locked;
+    setLocked(next);
+    setShowTrackMenu(false);
+    setShowSpeedMenu(false);
+    setShowViewMenu(false);
+    setShowRotateMenu(false);
+    // Locking only makes the buttons inactive. The controls still slide away
+    // after a while, like in a normal (unlocked) view.
+    if (next) revealControls();
+    else setShowControls(true);
   }
   function togglePlay() {
     const v = videoRef.current;
@@ -416,12 +428,17 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   // pointer, so the swipe keeps working when the finger leaves the video area.
   function onVideoPointerDown(e: PointerEvent<HTMLDivElement>) {
     if (!item || item.kind !== "video") return;
-    if (locked) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target && target.closest("button, input, .vp-menu, .vp-progress, .vp-topbar, .vp-bottom")) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
+    if (locked) {
+      // Controls are locked: do not seek or change volume. A tap only shows or
+      // hides the grayed-out controls.
+      lockedTapRef.current = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, startTime: Date.now() };
+      return;
+    }
     gestureRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -436,6 +453,13 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
   }
   function onVideoPointerMove(e: PointerEvent<HTMLDivElement>) {
+    const lt = lockedTapRef.current;
+    if (lt) {
+      if (lt.pointerId === e.pointerId && (Math.abs(e.clientX - lt.startX) > 12 || Math.abs(e.clientY - lt.startY) > 12)) {
+        lockedTapRef.current = null;
+      }
+      return;
+    }
     const g = gestureRef.current;
     if (!g || g.pointerId !== e.pointerId) return;
     const dx = e.clientX - g.startX;
@@ -463,7 +487,16 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     }
   }
   function onVideoPointerUp(e: PointerEvent<HTMLDivElement>) {
-    if (locked) return;
+    const lt = lockedTapRef.current;
+    if (lt) {
+      lockedTapRef.current = null;
+      if (lt.pointerId === e.pointerId && Date.now() - lt.startTime < 400
+          && Math.abs(e.clientX - lt.startX) < 12 && Math.abs(e.clientY - lt.startY) < 12) {
+        if (showControlsRef.current) setShowControls(false);
+        else revealControls();
+      }
+      return;
+    }
     const g = gestureRef.current;
     if (!g || g.pointerId !== e.pointerId) return;
     gestureRef.current = null;
@@ -503,6 +536,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   }
   function onVideoPointerCancel(e: PointerEvent<HTMLDivElement>) {
     if (gestureRef.current?.pointerId === e.pointerId) gestureRef.current = null;
+    if (lockedTapRef.current?.pointerId === e.pointerId) lockedTapRef.current = null;
   }
 
   // Drag the seek bar: the play position follows the finger and the time shows.
@@ -569,6 +603,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     setMuted(false);
     setHud(null);
     gestureRef.current = null;
+    lockedTapRef.current = null;
     const resumeAt = item && item.kind === "video" ? loadPosition(item) : 0;
     resumeTimeRef.current = resumeAt;
     lastSavedRef.current = 0;
@@ -726,11 +761,10 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     if (!c) return;
     function onMove() {
       setShowControls(true);
-      if (locked) return;
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
       hideTimerRef.current = window.setTimeout(() => {
         const v = videoRef.current;
-        if (v && !v.paused && !locked) setShowControls(false);
+        if (v && !v.paused) setShowControls(false);
       }, 6000);
     }
     c.addEventListener("mousemove", onMove);
@@ -1053,7 +1087,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       ) : null}
                     </div>
                     <button type="button" className="vp-btn" onClick={() => setShowControls(false)} disabled={locked} title="Hide controls">Hide</button>
-                    <button type="button" className={`vp-btn ${locked ? "active" : ""}`} onClick={() => setLocked((l) => { const next = !l; if (next) { setShowControls(true); setShowTrackMenu(false); setShowSpeedMenu(false); setShowViewMenu(false); setShowRotateMenu(false); } return next; })} title="Lock controls (keep them on screen)">{locked ? "Locked" : "Lock"}</button>
+                    <button type="button" className={`vp-btn ${locked ? "active" : ""}`} onClick={toggleLock} title={locked ? "Unlock controls" : "Lock controls (hide them from taps)"}>{locked ? "Unlock" : "Lock"}</button>
                     <button type="button" className="vp-btn" onClick={() => void togglePip()} disabled={!document.pictureInPictureEnabled || locked} title="Picture in picture">PiP</button>
                     <button type="button" className="vp-btn" onClick={() => void toggleFullscreen()} disabled={locked} title="Full screen (f)">{fullscreen || pseudoFullscreen ? "Exit" : "Full"}</button>
                   </div>

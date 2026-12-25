@@ -8,6 +8,14 @@ import { formatDuration, formatFullDate, formatSize, formatTime } from "../../..
 import { setStreamPlaybackTime } from "../account";
 import { backend } from "../backend";
 import { loadVideoPosition, saveVideoPosition } from "../positions";
+import {
+  audioTitle,
+  fmtAudioTime,
+  openAudio,
+  seekAudio,
+  toggleAudioPlay,
+  useAudioPlayerState,
+} from "../audioPlayer";
 import type { MediaItem } from "../types";
 
 type Props = {
@@ -48,6 +56,51 @@ function fileNameOf(item: MediaItem): string {
 }
 function savePosition(item: MediaItem, seconds: number | null): void {
   saveVideoPosition(positionKey(item), seconds);
+}
+
+function AudioPanel({ item }: { item: MediaItem }) {
+  const audio = useAudioPlayerState();
+  const active =
+    !!audio.item &&
+    audio.item.messageId === item.messageId &&
+    (audio.item.accountId || "") === (item.accountId || "") &&
+    (audio.item.chatId || "") === (item.chatId || "");
+  const playing = active && audio.playing;
+  const currentTime = active ? audio.currentTime : 0;
+  const duration = active && audio.duration > 0 ? audio.duration : Number(item.duration) || 0;
+  const error = active ? audio.error : null;
+  const blocked = active ? audio.blocked : false;
+  const value = duration > 0 ? Math.min(currentTime, duration) : currentTime;
+  let note = "Keeps playing when you close this window or switch apps.";
+  if (error) note = error;
+  else if (blocked) note = "Tap Play to start the audio.";
+  return (
+    <div className="audio-player">
+      <div className="audio-player-badge" aria-hidden="true">♪</div>
+      <div className="audio-player-title">{audioTitle(item)}</div>
+      <input
+        type="range"
+        className="audio-player-seek"
+        min={0}
+        max={duration}
+        step={0.1}
+        value={value}
+        onChange={(e) => seekAudio(Number(e.target.value))}
+        disabled={!active}
+        aria-label="Seek audio"
+      />
+      <div className="audio-player-times">
+        <span>{fmtAudioTime(currentTime)}</span>
+        <span>{fmtAudioTime(duration)}</span>
+      </div>
+      <div className="audio-player-row">
+        <button type="button" className="audio-player-btn" onClick={() => seekAudio(currentTime - 10)} disabled={!active} title="Back 10 seconds">-10</button>
+        <button type="button" className="audio-player-btn main" onClick={toggleAudioPlay} disabled={!active} title={playing ? "Pause" : "Play"}>{playing ? "Pause" : "Play"}</button>
+        <button type="button" className="audio-player-btn" onClick={() => seekAudio(currentTime + 10)} disabled={!active} title="Forward 10 seconds">+10</button>
+      </div>
+      <p className="audio-player-note">{note}</p>
+    </div>
+  );
 }
 
 export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }: Props) {
@@ -588,7 +641,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
       .then((url) => {
         if (cancelled) return;
         setFileUrl(url);
-        if (item.kind !== "photo" && item.kind !== "video" && item.kind !== "audio") setLoaded(true);
+        if (item.kind !== "photo" && item.kind !== "video") setLoaded(true);
       })
       .catch((e) => {
         if (!cancelled) setMediaError(e instanceof Error ? e.message : "The file is not available.");
@@ -824,6 +877,14 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     };
   }, [item, fileUrl]);
 
+  // Load the opened audio file into the shared audio player. Closing the viewer
+  // does not stop it, so the audio keeps playing in the background.
+  useEffect(() => {
+    if (!item || item.kind !== "audio" || !fileUrl) return;
+    openAudio(item, fileUrl);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.id, item?.kind, fileUrl]);
+
   // Close menus when clicking outside them.
   useEffect(() => {
     if (!showTrackMenu && !showSpeedMenu && !showViewMenu && !showRotateMenu) return;
@@ -933,15 +994,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                 onError={() => setMediaError("The file is not available.")}
               />
             ) : item.kind === "audio" ? (
-              <audio
-                key={item.id}
-                className="viewer-media show"
-                src={fileUrl}
-                controls
-                preload="auto"
-                onLoadedMetadata={() => setLoaded(true)}
-                onError={() => setMediaError("The audio could not be loaded.")}
-              />
+              <AudioPanel item={item} />
             ) : item.kind === "document" && (item.mime || "").toLowerCase() === "application/pdf" ? (
               <iframe
                 key={item.id}

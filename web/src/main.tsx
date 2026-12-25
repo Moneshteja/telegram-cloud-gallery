@@ -8,6 +8,7 @@ import Backup from "./components/Backup";
 import Charts from "./components/Charts";
 import Connections from "./components/Connections";
 
+import AudioMiniPlayer from "./components/AudioMiniPlayer";
 import Gallery from "./components/Gallery";
 import Login from "./components/Login";
 import Setup from "./components/Setup";
@@ -17,6 +18,8 @@ import { getSessionInfo, logoutRequest } from "./api";
 import type { SessionUser } from "./api";
 import { prepareVideoStream } from "./account";
 import { clearLocalPositions, syncPositionsFromServer } from "./positions";
+import { stopAudio } from "./audioPlayer";
+import "./audio.css";
 import { backend, accountBackend } from "./backend";
 import { AppError } from "./errors";
 import type { StatusResponse } from "./types";
@@ -50,6 +53,7 @@ function Home() {
           if (last !== null && last !== key) {
             await accountBackend.resetLocalData();
             clearLocalPositions();
+            stopAudio();
           }
           localStorage.setItem("cg_last_user", key);
           // Load the Telegram accounts saved for this site account, so they show on every device.
@@ -76,6 +80,7 @@ function Home() {
 
   useEffect(() => {
     function onUnauthorized() {
+      stopAudio();
       setAuthed(false);
       setCurrentUser(null);
       setStatus(null);
@@ -112,6 +117,7 @@ function Home() {
     if (prevUserRef.current !== null && prevUserRef.current !== key && key !== null) {
       void accountBackend.resetLocalData();
       clearLocalPositions();
+      stopAudio();
     }
     prevUserRef.current = key;
   }, [currentUser]);
@@ -124,6 +130,7 @@ function Home() {
     } finally {
       void accountBackend.resetLocalData();
       clearLocalPositions();
+      stopAudio();
       localStorage.removeItem("cg_last_user");
       setAuthed(false);
       setCurrentUser(null);
@@ -167,6 +174,7 @@ function Home() {
                 if (last !== null && last !== key) {
                   await accountBackend.resetLocalData();
                   clearLocalPositions();
+                  stopAudio();
                 }
                 localStorage.setItem("cg_last_user", key);
                 await accountBackend.syncFromServer();
@@ -294,4 +302,11 @@ function Home() {
 void prepareVideoStream();
 
 const rootEl = document.getElementById("root");
-if (rootEl) createRoot(rootEl).render(<Home />);
+if (rootEl) {
+  createRoot(rootEl).render(
+    <>
+      <Home />
+      <AudioMiniPlayer />
+    </>,
+  );
+}

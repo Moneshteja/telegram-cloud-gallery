@@ -7,6 +7,7 @@ import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, DownloadIcon, FileIcon, P
 import { formatDuration, formatFullDate, formatSize, formatTime } from "../../../lib/format";
 import { setStreamPlaybackTime } from "../account";
 import { backend } from "../backend";
+import { loadVideoPosition, saveVideoPosition } from "../positions";
 import type { MediaItem } from "../types";
 
 type Props = {
@@ -17,10 +18,6 @@ type Props = {
   onNeedMore?: () => void;
 };
 
-// Remember where each video was left, so opening it again continues from there.
-const POSITIONS_KEY = "cg_tg_positions";
-const RESUME_MIN_SECONDS = 3;
-const RESUME_END_GUARD_SECONDS = 5;
 const MAX_VOLUME = 4;
 const MIN_BRIGHTNESS = 0.2;
 const MAX_BRIGHTNESS = 1.5;
@@ -38,21 +35,9 @@ function readOrientationLock(): OrientationLock {
 function positionKey(item: MediaItem): string {
   return `${item.accountId || ""}:${item.chatId || ""}:${item.messageId}`;
 }
-function readPositions(): Record<string, number> {
-  try {
-    const raw = localStorage.getItem(POSITIONS_KEY);
-    const parsed = raw ? JSON.parse(raw) : null;
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
+// Where each video was left is kept in this browser and synced to the sign-in account.
 function loadPosition(item: MediaItem): number {
-  const saved = Number(readPositions()[positionKey(item)] || 0);
-  if (!Number.isFinite(saved) || saved < RESUME_MIN_SECONDS) return 0;
-  // Near the end means the video was watched: start again from the beginning.
-  if (item.duration && saved >= item.duration - RESUME_END_GUARD_SECONDS) return 0;
-  return saved;
+  return loadVideoPosition(positionKey(item), item.duration);
 }
 function fileNameOf(item: MediaItem): string {
   if (item.fileName) return item.fileName;
@@ -62,21 +47,7 @@ function fileNameOf(item: MediaItem): string {
   return `${item.kind}-${item.messageId}`;
 }
 function savePosition(item: MediaItem, seconds: number | null): void {
-  try {
-    const map = readPositions();
-    const key = positionKey(item);
-    if (seconds === null || !Number.isFinite(seconds) || seconds < 1) {
-      delete map[key];
-    } else {
-      map[key] = Math.floor(seconds);
-      const keys = Object.keys(map);
-      // Keep the list small: drop the oldest entries first.
-      for (let i = 0; i < keys.length - 300; i++) delete map[keys[i]];
-    }
-    localStorage.setItem(POSITIONS_KEY, JSON.stringify(map));
-  } catch {
-    /* ignore */
-  }
+  saveVideoPosition(positionKey(item), seconds);
 }
 
 export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }: Props) {

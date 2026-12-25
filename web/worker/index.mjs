@@ -361,10 +361,14 @@ function tgSettingKey(session) {
   return `tg:${String(session.username).toLowerCase()}`;
 }
 
-async function tgCryptoKey(env) {
+async function syncCryptoKey(env, purpose) {
   const cfg = authConfig(env);
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("tg-sync|" + sessionKeyMaterial(cfg)));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(purpose + "|" + sessionKeyMaterial(cfg)));
   return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+function tgCryptoKey(env) {
+  return syncCryptoKey(env, "tg-sync");
 }
 
 async function encryptTg(env, data) {
@@ -435,6 +439,99 @@ async function handleTgSave(request, env) {
   const payload = { accounts, updatedAt: Date.now() };
   await setSetting(env, tgSettingKey(session), await encryptTg(env, payload));
   return json({ ok: true, updatedAt: payload.updatedAt, count: accounts.length });
+}
+
+/* ------------------------------ Playback position sync ------------------------------ */
+// Video resume positions are kept per sign-in account, so a video opened on another
+// device continues from the same second. The data is encrypted on the server.
+const POS_PURPOSE = "pos-sync";
+const POS_MAX_BYTES = 512 * 1024;
+const POS_MAX_ENTRIES = 2000;
+
+function posSettingKey(session) {
+  return `pos:${String(session.username).toLowerCase()}`;
+}
+
+async function encryptPos(env, data) {
+  const key = await syncCryptoKey(env, POS_PURPOSE);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(data)));
+  return `${bytesToB64url(iv)}.${bytesToB64url(new Uint8Array(cipher))}`;
+}
+
+async function decryptPos(env, text) {
+  try {
+    const [ivPart, dataPart] = String(text).split(".");
+    if (!ivPart || !dataPart) return null;
+    const key = await syncCryptoKey(env, POS_PURPOSE);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64urlToBytes(ivPart) }, key, b64urlToBytes(dataPart));
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    return null;
+  }
+}
+
+function cleanPositions(value) {
+  const out = {};
+  const entries = value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : [];
+  let n = 0;
+  for (const [k, v] of entries) {
+    if (!v || typeof v !== "object") continue;
+    const t = Number(v.t);
+    const at = Number(v.at);
+    if (!Number.isFinite(t) || !Number.isFinite(at)) continue;
+    const key = String(k).slice(0, 300);
+    if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    out[key] = { t: Math.max(0, Math.floor(t)), at: Math.max(0, Math.floor(at)) };
+    if (++n >= POS_MAX_ENTRIES) break;
+  }
+  return out;
+}
+
+function mergePositions(a, b) {
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b || {})) {
+    const cur = out[k];
+    if (!cur || v.at >= cur.at) out[k] = v;
+  }
+  const keys = Object.keys(out);
+  if (keys.length > POS_MAX_ENTRIES) {
+    keys.sort((x, y) => out[y].at - out[x].at);
+    const trimmed = {};
+    for (const k of keys.slice(0, POS_MAX_ENTRIES)) trimmed[k] = out[k];
+    return trimmed;
+  }
+  return out;
+}
+
+async function handlePosLoad(request, env) {
+  const session = await getSession(request, env);
+  if (!session) return json({ error: "Sign in first.", code: "UNAUTHENTICATED" }, 401);
+  const raw = await getSetting(env, posSettingKey(session));
+  if (!raw) return json({ positions: {}, updatedAt: null });
+  const data = await decryptPos(env, raw);
+  return json({ positions: cleanPositions(data?.positions), updatedAt: data?.updatedAt || null });
+}
+
+async function handlePosSave(request, env) {
+  if (!originAllowed(request, env)) return json({ error: "This request is not allowed.", code: "BAD_ORIGIN" }, 403);
+  const session = await getSession(request, env);
+  if (!session) return json({ error: "Sign in first.", code: "UNAUTHENTICATED" }, 401);
+  const bodyText = await request.text();
+  if (bodyText.length > POS_MAX_BYTES) return json({ error: "Too much playback data.", code: "TOO_LARGE" }, 413);
+  let body = {};
+  try {
+    body = JSON.parse(bodyText) || {};
+  } catch {
+    body = {};
+  }
+  const incoming = cleanPositions(body.positions);
+  const raw = await getSetting(env, posSettingKey(session));
+  const prev = raw ? await decryptPos(env, raw) : null;
+  const merged = mergePositions(cleanPositions(prev?.positions), incoming);
+  const payload = { positions: merged, updatedAt: Date.now() };
+  await setSetting(env, posSettingKey(session), await encryptPos(env, payload));
+  return json({ ok: true, updatedAt: payload.updatedAt, count: Object.keys(merged).length, positions: merged });
 }
 
 /* ------------------------------ API handlers ------------------------------ */
@@ -658,6 +755,11 @@ async function routeApi(request, env, url) {
   if (path === "/api/tg") {
     if (method === "GET") return handleTgLoad(request, env);
     if (method === "POST") return handleTgSave(request, env);
+    return json({ error: "Method not allowed.", code: "METHOD" }, 405);
+  }
+  if (path === "/api/positions") {
+    if (method === "GET") return handlePosLoad(request, env);
+    if (method === "POST") return handlePosSave(request, env);
     return json({ error: "Method not allowed.", code: "METHOD" }, 405);
   }
 

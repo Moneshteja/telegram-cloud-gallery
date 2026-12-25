@@ -238,7 +238,7 @@ export default function Connections({ onRefreshStatus, onSiteLogout }: { onRefre
         <section className="card" style={{ margin: 16, padding: 16 }}>
           <h3>Connected accounts</h3>
           <p className="card-text" style={{ fontSize: 13 }}>
-            Accounts, bot tokens and all media data stay in this browser on this device only. Nothing is saved on our server.
+            Telegram accounts and chosen chats are saved to your sign-in account, so they show on every device where you sign in. Bot tokens and media data stay in this browser.
           </p>
           {accounts.length === 0 ? <p>No accounts connected yet.</p> : (
             <ul style={{ listStyle: "none", padding: 0 }}>
@@ -246,7 +246,7 @@ export default function Connections({ onRefreshStatus, onSiteLogout }: { onRefre
                 <li key={a.id} style={{ marginBottom: 8, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <strong>{a.name}</strong>
                   {a.username ? <span>(@{a.username})</span> : null}
-                  <span style={{ color: "#999", fontSize: 12 }}>● Local only (this browser)</span>
+                  <span style={{ color: "#999", fontSize: 12 }}>{a.serverSync ? "● Synced with your sign-in account" : "● Local only (this browser)"}</span>
                   <button type="button" className="btn btn-secondary" onClick={() => void loadChatsFor(a.id)}>Choose chats</button>
                   <button type="button" className="btn btn-secondary" onClick={() => void removeAccount(a.id)}>Disconnect</button>
                 </li>

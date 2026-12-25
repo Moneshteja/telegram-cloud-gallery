@@ -50,6 +50,8 @@ function Home() {
             await accountBackend.resetLocalData();
           }
           localStorage.setItem("cg_last_user", key);
+          // Load the Telegram accounts saved for this site account, so they show on every device.
+          await accountBackend.syncFromServer();
           setAuthed(true);
           setCurrentUser(info.user);
         } else {
@@ -160,6 +162,7 @@ function Home() {
                   await accountBackend.resetLocalData();
                 }
                 localStorage.setItem("cg_last_user", key);
+                await accountBackend.syncFromServer();
                 setAuthed(true);
                 setCurrentUser(info.user);
               } else {

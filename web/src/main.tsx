@@ -16,6 +16,7 @@ import Spinner from "../../components/Spinner";
 import { getSessionInfo, logoutRequest } from "./api";
 import type { SessionUser } from "./api";
 import { prepareVideoStream } from "./account";
+import { clearLocalPositions, syncPositionsFromServer } from "./positions";
 import { backend, accountBackend } from "./backend";
 import { AppError } from "./errors";
 import type { StatusResponse } from "./types";
@@ -48,10 +49,13 @@ function Home() {
           const key = `${info.user.username}:${info.user.role}`;
           if (last !== null && last !== key) {
             await accountBackend.resetLocalData();
+            clearLocalPositions();
           }
           localStorage.setItem("cg_last_user", key);
           // Load the Telegram accounts saved for this site account, so they show on every device.
           await accountBackend.syncFromServer();
+          // Load the video resume positions saved for this site account too.
+          await syncPositionsFromServer();
           setAuthed(true);
           setCurrentUser(info.user);
         } else {
@@ -107,6 +111,7 @@ function Home() {
     const key = currentUser ? `${currentUser.username}:${currentUser.role}` : null;
     if (prevUserRef.current !== null && prevUserRef.current !== key && key !== null) {
       void accountBackend.resetLocalData();
+      clearLocalPositions();
     }
     prevUserRef.current = key;
   }, [currentUser]);
@@ -118,6 +123,7 @@ function Home() {
       /* The login screen shows again either way. */
     } finally {
       void accountBackend.resetLocalData();
+      clearLocalPositions();
       localStorage.removeItem("cg_last_user");
       setAuthed(false);
       setCurrentUser(null);
@@ -160,9 +166,11 @@ function Home() {
                 const key = `${info.user.username}:${info.user.role}`;
                 if (last !== null && last !== key) {
                   await accountBackend.resetLocalData();
+                  clearLocalPositions();
                 }
                 localStorage.setItem("cg_last_user", key);
                 await accountBackend.syncFromServer();
+                await syncPositionsFromServer();
                 setAuthed(true);
                 setCurrentUser(info.user);
               } else {

@@ -172,3 +172,17 @@ export async function loadTgAccounts(): Promise<TgAccountPayload[]> {
 export async function saveTgAccounts(accounts: TgAccountPayload[]): Promise<void> {
   await api<{ ok: boolean }>("/api/tg", jsonInit("POST", { accounts }));
 }
+
+// Video resume positions saved for this sign-in account, so every device continues
+// from the same second. t is seconds, at is when it was saved (ms).
+export type PlaybackPosition = { t: number; at: number };
+
+export async function loadPlaybackPositions(): Promise<Record<string, PlaybackPosition>> {
+  const data = await api<{ positions?: Record<string, PlaybackPosition> }>("/api/positions");
+  return data.positions && typeof data.positions === "object" ? data.positions : {};
+}
+
+export async function savePlaybackPositions(positions: Record<string, PlaybackPosition>): Promise<Record<string, PlaybackPosition>> {
+  const data = await api<{ positions?: Record<string, PlaybackPosition> }>("/api/positions", jsonInit("POST", { positions }));
+  return data.positions && typeof data.positions === "object" ? data.positions : {};
+}

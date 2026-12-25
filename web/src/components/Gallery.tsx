@@ -795,50 +795,57 @@ function Tile({ item, onOpen }: { item: MediaItem; onOpen: () => void }) {
     };
   }, [item.id, failed]);
 
-  const fallbackName = item.kind === "video" ? (item.fileName || item.caption || "Video") : "";
+  const isVideo = item.kind === "video";
+  const videoName = isVideo ? (item.fileName || item.caption || "Video") : "";
+
+  const preview = failed ? (
+    <span className="tile-fallback">
+      {isVideo ? (
+        <VideoIcon width={28} height={28} />
+      ) : item.kind === "audio" ? (
+        <AudioIcon width={28} height={28} />
+      ) : item.kind === "apk" ? (
+        <PackageIcon width={28} height={28} />
+      ) : item.kind === "photo" ? (
+        <PhotoIcon width={28} height={28} />
+      ) : (
+        <FileIcon width={28} height={28} />
+      )}
+    </span>
+  ) : src ? (
+    <img
+      src={src}
+      alt={item.caption || (isVideo ? "Video preview" : "Photo preview")}
+      loading="lazy"
+      decoding="async"
+      draggable={false}
+      onError={() => setFailed(true)}
+    />
+  ) : null;
 
   return (
     <button
       ref={ref}
       type="button"
-      className="tile"
+      className={isVideo ? "tile tile-video" : "tile"}
       onClick={onOpen}
       title={item.caption || item.fileName || undefined}
-      aria-label={item.kind === "video" ? "Open video" : "Open photo"}
+      aria-label={isVideo ? "Open video" : "Open photo"}
     >
-      {failed ? (
-        <span className={fallbackName ? "tile-fallback tile-fallback-named" : "tile-fallback"}>
-          {item.kind === "video" ? (
-            <VideoIcon width={28} height={28} />
-          ) : item.kind === "audio" ? (
-            <AudioIcon width={28} height={28} />
-          ) : item.kind === "apk" ? (
-            <PackageIcon width={28} height={28} />
-          ) : item.kind === "photo" ? (
-            <PhotoIcon width={28} height={28} />
-          ) : (
-            <FileIcon width={28} height={28} />
-          )}
-          {fallbackName ? <span className="tile-fallback-name">{fallbackName}</span> : null}
-        </span>
-      ) : src ? (
-        <img
-          src={src}
-          alt={item.caption || (item.kind === "video" ? "Video preview" : "Photo preview")}
-          loading="lazy"
-          decoding="async"
-          draggable={false}
-          onError={() => setFailed(true)}
-        />
-      ) : null}
-      {item.kind === "video" ? (
+      {isVideo ? (
         <>
-          <span className="tile-play">
-            <PlayIcon width={12} height={12} />
+          <span className="tile-video-media">
+            {preview}
+            <span className="tile-play">
+              <PlayIcon width={12} height={12} />
+            </span>
+            {item.duration ? <span className="tile-duration">{formatDuration(item.duration)}</span> : null}
           </span>
-          {item.duration ? <span className="tile-duration">{formatDuration(item.duration)}</span> : null}
+          <span className="tile-video-name">{videoName}</span>
         </>
-      ) : null}
+      ) : (
+        preview
+      )}
     </button>
   );
 }

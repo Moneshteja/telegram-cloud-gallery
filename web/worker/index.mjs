@@ -351,6 +351,92 @@ async function recordLoginFor(env, username, request) {
   }
 }
 
+/* ------------------------------ Telegram account sync ------------------------------ */
+// Telegram accounts (login sessions and chosen chats) are kept per sign-in account,
+// so every device that signs in with the same account sees the same Telegram accounts.
+// The data is encrypted on the server with a key made from the server secret.
+const TG_MAX_BYTES = 256 * 1024;
+
+function tgSettingKey(session) {
+  return `tg:${String(session.username).toLowerCase()}`;
+}
+
+async function tgCryptoKey(env) {
+  const cfg = authConfig(env);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("tg-sync|" + sessionKeyMaterial(cfg)));
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptTg(env, data) {
+  const key = await tgCryptoKey(env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(data)));
+  return `${bytesToB64url(iv)}.${bytesToB64url(new Uint8Array(cipher))}`;
+}
+
+async function decryptTg(env, text) {
+  try {
+    const [ivPart, dataPart] = String(text).split(".");
+    if (!ivPart || !dataPart) return null;
+    const key = await tgCryptoKey(env);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64urlToBytes(ivPart) }, key, b64urlToBytes(dataPart));
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    return null;
+  }
+}
+
+function cleanTgAccounts(value) {
+  const arr = Array.isArray(value) ? value : [];
+  const out = [];
+  for (const a of arr) {
+    if (!a || typeof a !== "object") continue;
+    const id = String(a.id ?? "").slice(0, 80);
+    const session = String(a.session ?? "").slice(0, 4000);
+    if (!id || !session) continue;
+    const user = a.user && typeof a.user === "object"
+      ? {
+          id: String(a.user.id ?? "").slice(0, 80),
+          name: String(a.user.name ?? "").slice(0, 200),
+          username: a.user.username ? String(a.user.username).slice(0, 100) : null,
+        }
+      : null;
+    const selectedChatIds = (Array.isArray(a.selectedChatIds) ? a.selectedChatIds : [])
+      .slice(0, 5000)
+      .map((x) => String(x).slice(0, 200));
+    out.push({ id, session, user, selectedChatIds });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+async function handleTgLoad(request, env) {
+  const session = await getSession(request, env);
+  if (!session) return json({ error: "Sign in first.", code: "UNAUTHENTICATED" }, 401);
+  const raw = await getSetting(env, tgSettingKey(session));
+  if (!raw) return json({ accounts: [], updatedAt: null });
+  const data = await decryptTg(env, raw);
+  return json({ accounts: cleanTgAccounts(data?.accounts), updatedAt: data?.updatedAt || null });
+}
+
+async function handleTgSave(request, env) {
+  if (!originAllowed(request, env)) return json({ error: "This request is not allowed.", code: "BAD_ORIGIN" }, 403);
+  const session = await getSession(request, env);
+  if (!session) return json({ error: "Sign in first.", code: "UNAUTHENTICATED" }, 401);
+  const bodyText = await request.text();
+  if (bodyText.length > TG_MAX_BYTES) return json({ error: "Too much account data.", code: "TOO_LARGE" }, 413);
+  let body = {};
+  try {
+    body = JSON.parse(bodyText) || {};
+  } catch {
+    body = {};
+  }
+  const accounts = cleanTgAccounts(body.accounts);
+  const payload = { accounts, updatedAt: Date.now() };
+  await setSetting(env, tgSettingKey(session), await encryptTg(env, payload));
+  return json({ ok: true, updatedAt: payload.updatedAt, count: accounts.length });
+}
+
 /* ------------------------------ API handlers ------------------------------ */
 
 async function handleLogin(request, env) {
@@ -568,6 +654,11 @@ async function routeApi(request, env, url) {
       return json({ error: "Sign in first.", code: "UNAUTHENTICATED" }, 401);
     }
     return json({ authenticated: true, user: { username: session.username, role: session.role } });
+  }
+  if (path === "/api/tg") {
+    if (method === "GET") return handleTgLoad(request, env);
+    if (method === "POST") return handleTgSave(request, env);
+    return json({ error: "Method not allowed.", code: "METHOD" }, 405);
   }
 
   if (method !== "GET" && method !== "HEAD" && !originAllowed(request, env)) {

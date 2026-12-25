@@ -72,6 +72,16 @@ jobs:
             git commit -m "Sync Telegram accounts across devices for the same sign-in account"
             git push origin HEAD:main
           fi
+      - name: One-time source fix (sync video resume positions across devices)
+        run: |
+          python3 web/dev-test/patch_playback_sync.py
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Sync video resume positions across devices for the same sign-in account"
+            git push origin HEAD:main
+          fi
       - name: Build Android APK
         run: |
           chmod +x android/build-apk.sh

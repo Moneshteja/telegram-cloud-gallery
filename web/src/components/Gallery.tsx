@@ -795,17 +795,19 @@ function Tile({ item, onOpen }: { item: MediaItem; onOpen: () => void }) {
     };
   }, [item.id, failed]);
 
+  const fallbackName = item.kind === "video" ? (item.fileName || item.caption || "Video") : "";
+
   return (
     <button
       ref={ref}
       type="button"
       className="tile"
       onClick={onOpen}
-      title={item.caption || undefined}
+      title={item.caption || item.fileName || undefined}
       aria-label={item.kind === "video" ? "Open video" : "Open photo"}
     >
       {failed ? (
-        <span className="tile-fallback">
+        <span className={fallbackName ? "tile-fallback tile-fallback-named" : "tile-fallback"}>
           {item.kind === "video" ? (
             <VideoIcon width={28} height={28} />
           ) : item.kind === "audio" ? (
@@ -817,6 +819,7 @@ function Tile({ item, onOpen }: { item: MediaItem; onOpen: () => void }) {
           ) : (
             <FileIcon width={28} height={28} />
           )}
+          {fallbackName ? <span className="tile-fallback-name">{fallbackName}</span> : null}
         </span>
       ) : src ? (
         <img

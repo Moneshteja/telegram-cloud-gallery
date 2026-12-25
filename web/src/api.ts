@@ -155,3 +155,20 @@ export async function logoutRequest(): Promise<void> {
     clearAuthToken();
   }
 }
+
+// Telegram accounts saved for this sign-in account, so every device sees the same accounts.
+export type TgAccountPayload = {
+  id: string;
+  session: string;
+  user: { id: string; name: string; username: string | null } | null;
+  selectedChatIds: string[];
+};
+
+export async function loadTgAccounts(): Promise<TgAccountPayload[]> {
+  const data = await api<{ accounts?: TgAccountPayload[] }>("/api/tg");
+  return Array.isArray(data.accounts) ? data.accounts : [];
+}
+
+export async function saveTgAccounts(accounts: TgAccountPayload[]): Promise<void> {
+  await api<{ ok: boolean }>("/api/tg", jsonInit("POST", { accounts }));
+}

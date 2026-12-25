@@ -92,6 +92,16 @@ jobs:
             git commit -m "Add a built-in audio player with background playback"
             git push origin HEAD:main
           fi
+      - name: One-time source fix (video previews and file names)
+        run: |
+          python3 web/dev-test/patch_video_previews.py
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Show video previews for videos sent as files; show the file name when no preview exists"
+            git push origin HEAD:main
+          fi
       - name: Build Android APK
         run: |
           chmod +x android/build-apk.sh

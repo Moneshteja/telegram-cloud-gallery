@@ -86,9 +86,11 @@ export function clearLocalPositions(): void {
   }
 }
 
-function schedulePush(delay = 1500): void {
+function schedulePush(delay = 15000): void {
   if (!serverSyncActive || !getAuthToken()) return;
   // Do not move the timer on every save: a playing video saves about once a second.
+  // Send the saved positions at most every 15 seconds, so the server gets few writes.
+  // A newer local position is kept and sent later if the page closes first.
   if (pushTimer !== null) return;
   pushTimer = setTimeout(() => {
     pushTimer = null;

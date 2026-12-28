@@ -84,4 +84,4 @@ GitHub Pages deploy: push to `main` in `Moneshteja/telegram-cloud-gallery`, or r
 These are older versions and are not used by the hosted website:
 
 - **Next.js server** (`app/`, `lib/`, `components/`): the earlier phone-number (GramJS) version. Build with `npm run build:next`.
-- **Android APK** (`android/`, `mobile/`): the on-phone bot app. Build it with `bash android/build-apk.sh`. The signing keystore and built APK are not in this repo.
+- **Android APK** (`android/`, `mobile/`): the on-phone bot app. Build it with `bash android/build-apk.sh`. The signing keystore and built APK are not in this repo. For release builds, supply the signing key through `ANDROID_SIGNING_KEYSTORE` / `ANDROID_SIGNING_KEYSTORE_BASE64` and `ANDROID_SIGNING_KEYSTORE_PASSWORD` (see `SECURITY-REVIEW.md`).

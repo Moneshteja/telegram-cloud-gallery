@@ -40,12 +40,12 @@ jobs:
           text = account.read_text(encoding="utf-8")
           start = text.find("let streamWorkerPromise: Promise<boolean> | null = null;")
           end = text.find("// The service worker asks the page for video bytes")
-          if start >= 0 and end > start and 'from "./videoStreamWorker"' not in text:
-              block = 'import { prepareVideoStream } from "./videoStreamWorker";\nexport { prepareVideoStream };\n\n'
+          if start >= 0 and end > start and 'from \"./videoStreamWorker\"' not in text:
+              block = 'import { prepareVideoStream } from \"./videoStreamWorker\";\nexport { prepareVideoStream };\n\n'
               account.write_text(text[:start] + block + text[end:], encoding="utf-8")
               changed = True
 
-          # The old rename step kept adding "Telegram" to this sentence on every run.
+          # The old rename step kept adding \"Telegram\" to this sentence on every run.
           setup = Path("web/src/components/Setup.tsx")
           text = setup.read_text(encoding="utf-8")
           fixed = re.sub(r"Telegram(?: Telegram)+ Cloud Gallery will only", "Telegram Cloud Gallery will only", text)
@@ -138,6 +138,7 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
     needs: build
     steps:
       - id: deployment

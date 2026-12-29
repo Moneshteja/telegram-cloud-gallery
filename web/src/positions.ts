@@ -22,6 +22,40 @@ const pending: PositionMap = {};
 const PLAY_PUSH_MS = 60000;
 const FLUSH_PUSH_MS = 1500;
 
+// Hard cap for one browser per UTC day. Each push writes one database row on
+// the server. The server allows 20,000 row writes a day for the whole site, so
+// this cap keeps playback sync far below that limit. When the cap is reached,
+// positions stay in the browser and go to the server on the next day.
+const POS_DAILY_PUSH_CAP = 300;
+const PUSH_BUDGET_KEY = "cg_pos_push_budget";
+
+function utcDay(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function readPushBudget(): { d: string; n: number } {
+  try {
+    const raw = localStorage.getItem(PUSH_BUDGET_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as { d?: unknown; n?: unknown };
+      if (p && p.d === utcDay() && typeof p.n === "number" && Number.isFinite(p.n)) {
+        return { d: p.d, n: Math.max(0, Math.floor(p.n)) };
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return { d: utcDay(), n: 0 };
+}
+
+function bumpPushBudget(): void {
+  try {
+    localStorage.setItem(PUSH_BUDGET_KEY, JSON.stringify({ d: utcDay(), n: readPushBudget().n + 1 }));
+  } catch {
+    /* ignore */
+  }
+}
+
 function readLocal(): PositionMap {
   const out: PositionMap = {};
   try {
@@ -150,6 +184,15 @@ async function pushPositions(): Promise<void> {
       delete pending[k];
     }
     if (Object.keys(batch).length === 0) return;
+    if (readPushBudget().n >= POS_DAILY_PUSH_CAP) {
+      // Daily cap reached: keep the positions and send them later.
+      for (const [k, v] of Object.entries(batch)) {
+        const cur = pending[k];
+        if (!cur || v.at >= cur.at) pending[k] = v;
+      }
+      return;
+    }
+    bumpPushBudget();
     const remote = await savePlaybackPositions(batch);
     if (!serverSyncActive) return;
     failureCount = 0;

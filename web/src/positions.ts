@@ -11,9 +11,16 @@ type PositionMap = Record<string, PlaybackPosition>;
 
 let serverSyncActive = false;
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
+let pushDueAt = 0;
 let pushRunning = false;
 let pushAgain = false;
+let failureCount = 0;
 const pending: PositionMap = {};
+
+// While a video plays, send the position to the server at most once a minute.
+// Pause, seek, close and end send it right away with a short delay.
+const PLAY_PUSH_MS = 60000;
+const FLUSH_PUSH_MS = 1500;
 
 function readLocal(): PositionMap {
   const out: PositionMap = {};
@@ -60,7 +67,7 @@ export function loadVideoPosition(key: string, duration?: number | null): number
   return saved;
 }
 
-export function saveVideoPosition(key: string, seconds: number | null): void {
+export function saveVideoPosition(key: string, seconds: number | null, flush = false): void {
   const map = readLocal();
   if (seconds === null || !Number.isFinite(seconds) || seconds < 1) {
     map[key] = { t: 0, at: Date.now() };
@@ -69,7 +76,7 @@ export function saveVideoPosition(key: string, seconds: number | null): void {
   }
   writeLocal(map);
   pending[key] = map[key];
-  schedulePush();
+  schedulePush(flush ? FLUSH_PUSH_MS : PLAY_PUSH_MS);
 }
 
 export function clearLocalPositions(): void {
@@ -78,6 +85,8 @@ export function clearLocalPositions(): void {
     clearTimeout(pushTimer);
     pushTimer = null;
   }
+  pushDueAt = 0;
+  failureCount = 0;
   for (const k of Object.keys(pending)) delete pending[k];
   try {
     localStorage.removeItem(POSITIONS_KEY);
@@ -86,14 +95,19 @@ export function clearLocalPositions(): void {
   }
 }
 
-function schedulePush(delay = 15000): void {
+function schedulePush(delay: number): void {
   if (!serverSyncActive || !getAuthToken()) return;
-  // Do not move the timer on every save: a playing video saves about once a second.
-  // Send the saved positions at most every 15 seconds, so the server gets few writes.
-  // A newer local position is kept and sent later if the page closes first.
-  if (pushTimer !== null) return;
+  // Do not move the timer later on every save: a playing video saves about once a
+  // second in this browser. The server gets the position at most once a minute, or
+  // sooner when the user pauses, seeks or closes the video. Fewer sends mean fewer
+  // database writes on the server.
+  const due = Date.now() + delay;
+  if (pushTimer !== null && pushDueAt <= due) return;
+  if (pushTimer !== null) clearTimeout(pushTimer);
+  pushDueAt = due;
   pushTimer = setTimeout(() => {
     pushTimer = null;
+    pushDueAt = 0;
     void pushPositions();
   }, delay);
 }
@@ -138,14 +152,21 @@ async function pushPositions(): Promise<void> {
     if (Object.keys(batch).length === 0) return;
     const remote = await savePlaybackPositions(batch);
     if (!serverSyncActive) return;
+    failureCount = 0;
     mergeFromServer(remote, false);
+    // A position changed in this browser while the send was in flight.
+    if (Object.keys(pending).length > 0) schedulePush(FLUSH_PUSH_MS);
   } catch {
     // Keep the changes and try again later, or on the next page load.
     for (const [k, v] of Object.entries(batch)) {
       const cur = pending[k];
       if (!cur || v.at >= cur.at) pending[k] = v;
     }
-    if (serverSyncActive && getAuthToken()) schedulePush(5000);
+    // Back off on failure: the server may be busy or over its daily limit.
+    // A long pause avoids a tight retry loop that would only add requests.
+    failureCount += 1;
+    const retryDelay = failureCount <= 1 ? 30000 : failureCount === 2 ? 60000 : failureCount === 3 ? 120000 : 300000;
+    if (serverSyncActive && getAuthToken()) schedulePush(retryDelay);
   } finally {
     pushRunning = false;
     if (pushAgain) {
@@ -168,6 +189,7 @@ export async function syncPositionsFromServer(): Promise<void> {
     return;
   }
   serverSyncActive = true;
+  failureCount = 0;
   mergeFromServer(remote, true);
   if (Object.keys(pending).length > 0) schedulePush(200);
 }

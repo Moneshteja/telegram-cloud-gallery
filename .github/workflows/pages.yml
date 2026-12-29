@@ -40,12 +40,12 @@ jobs:
           text = account.read_text(encoding="utf-8")
           start = text.find("let streamWorkerPromise: Promise<boolean> | null = null;")
           end = text.find("// The service worker asks the page for video bytes")
-          if start >= 0 and end > start and 'from \"./videoStreamWorker\"' not in text:
-              block = 'import { prepareVideoStream } from \"./videoStreamWorker\";\nexport { prepareVideoStream };\n\n'
+          if start >= 0 and end > start and 'from "./videoStreamWorker"' not in text:
+              block = 'import { prepareVideoStream } from "./videoStreamWorker";\nexport { prepareVideoStream };\n\n'
               account.write_text(text[:start] + block + text[end:], encoding="utf-8")
               changed = True
 
-          # The old rename step kept adding \"Telegram\" to this sentence on every run.
+          # The old rename step kept adding "Telegram" to this sentence on every run.
           setup = Path("web/src/components/Setup.tsx")
           text = setup.read_text(encoding="utf-8")
           fixed = re.sub(r"Telegram(?: Telegram)+ Cloud Gallery will only", "Telegram Cloud Gallery will only", text)
@@ -100,6 +100,16 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
             git commit -m "Show the file name at the bottom of every video tile"
+            git push origin HEAD:main
+          fi
+      - name: One-time source fix (fewer server database writes)
+        run: |
+          python3 web/dev-test/patch_write_limits.py
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "Cut server database writes: send positions rarely, skip unchanged saves"
             git push origin HEAD:main
           fi
       - name: Build Android APK

@@ -54,8 +54,8 @@ function fileNameOf(item: MediaItem): string {
   if (item.kind === "audio") return `audio-${item.messageId}`;
   return `${item.kind}-${item.messageId}`;
 }
-function savePosition(item: MediaItem, seconds: number | null): void {
-  saveVideoPosition(positionKey(item), seconds);
+function savePosition(item: MediaItem, seconds: number | null, flush = false): void {
+  saveVideoPosition(positionKey(item), seconds, flush);
 }
 
 function AudioPanel({ item }: { item: MediaItem }) {
@@ -652,7 +652,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
       setPlaybackTime(0);
       if (currentItem && currentItem.kind === "video") {
         const v = videoRef.current;
-        if (v && !v.ended && v.currentTime > 0.5) savePosition(currentItem, v.currentTime);
+        if (v && !v.ended && v.currentTime > 0.5) savePosition(currentItem, v.currentTime, true);
       }
     };
   }, [item?.id, reloadKey]);
@@ -674,7 +674,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     if (!item || item.kind !== "video") return;
     const onHide = () => {
       const v = videoRef.current;
-      if (v && !v.ended && v.currentTime > 0.5) savePosition(item, v.currentTime);
+      if (v && !v.ended && v.currentTime > 0.5) savePosition(item, v.currentTime, true);
     };
     window.addEventListener("pagehide", onHide);
     return () => window.removeEventListener("pagehide", onHide);
@@ -1063,7 +1063,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       setPlaying(false);
                       setShowControls(true);
                       const v = videoRef.current;
-                      if (v && !v.ended && v.currentTime > 0.5) savePosition(item, v.currentTime);
+                      if (v && !v.ended && v.currentTime > 0.5) savePosition(item, v.currentTime, true);
                       syncPlayhead();
                     }}
                     onTimeUpdate={() => {
@@ -1089,8 +1089,12 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       try { setBuffered(v.buffered.end(v.buffered.length - 1)); } catch { /* ignore */ }
                     }}
                     onSeeking={syncPlayhead}
-                    onSeeked={syncPlayhead}
-                    onEnded={() => { savePosition(item, null); setPlaying(false); setShowControls(true); }}
+                    onSeeked={() => {
+                      syncPlayhead();
+                      const v = videoRef.current;
+                      if (v && !v.ended && v.currentTime > 0.5) savePosition(item, v.currentTime, true);
+                    }}
+                    onEnded={() => { savePosition(item, null, true); setPlaying(false); setShowControls(true); }}
                     onError={() => setMediaError(backend.streamError?.(item) || "The video could not be loaded.")}
                   />
                 </div>

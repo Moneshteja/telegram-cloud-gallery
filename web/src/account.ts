@@ -123,6 +123,9 @@ let serverSyncActive = false;
 let serverPushTimer: ReturnType<typeof setTimeout> | null = null;
 let serverPushRunning = false;
 let serverPushAgain = false;
+// Last payload sent to the server. The same payload is not sent again, so a
+// reconnect or a page load with no changes does not write a database row.
+let lastPushedAccountsJson: string | null = null;
 
 function isSyncableAccount(acc: Account | undefined): acc is Account {
   return Boolean(acc && acc.session && !String(acc.id).startsWith("pending:") && !acc.loginClient);
@@ -150,7 +153,11 @@ async function pushAccountsToServer(): Promise<void> {
   serverPushRunning = true;
   try {
     const payload = serverAccountsPayload();
-    await saveTgAccounts(payload);
+    const payloadJson = JSON.stringify(payload);
+    if (payloadJson !== lastPushedAccountsJson) {
+      await saveTgAccounts(payload);
+      lastPushedAccountsJson = payloadJson;
+    }
     for (const a of accounts.values()) {
       if (isSyncableAccount(a)) a.serverSync = true;
     }
@@ -1368,6 +1375,7 @@ async function serveStreamRange(
 
 async function resetLocalAccountData(): Promise<void> {
   serverSyncActive = false;
+  lastPushedAccountsJson = null;
   if (serverPushTimer !== null) { clearTimeout(serverPushTimer); serverPushTimer = null; }
   for (const id of [...accountOrder]) {
     const acc = accounts.get(id);
@@ -1476,6 +1484,7 @@ const accountBackend: Backend & {
   async logout(): Promise<void> {
     // Logging out of this device must not remove the accounts saved on the server.
     serverSyncActive = false;
+    lastPushedAccountsJson = null;
     if (serverPushTimer !== null) { clearTimeout(serverPushTimer); serverPushTimer = null; }
     for (const id of [...accountOrder]) removeAccountInternal(id);
     localBot.clearLocalBots();

@@ -436,6 +436,12 @@ async function handleTgSave(request, env) {
     body = {};
   }
   const accounts = cleanTgAccounts(body.accounts);
+  // Skip the database write when the saved accounts did not change.
+  const raw = await getSetting(env, tgSettingKey(session));
+  const prev = raw ? await decryptTg(env, raw) : null;
+  if (prev && JSON.stringify(cleanTgAccounts(prev.accounts)) === JSON.stringify(accounts)) {
+    return json({ ok: true, updatedAt: prev.updatedAt || Date.now(), count: accounts.length });
+  }
   const payload = { accounts, updatedAt: Date.now() };
   await setSetting(env, tgSettingKey(session), await encryptTg(env, payload));
   return json({ ok: true, updatedAt: payload.updatedAt, count: accounts.length });
@@ -529,6 +535,11 @@ async function handlePosSave(request, env) {
   const raw = await getSetting(env, posSettingKey(session));
   const prev = raw ? await decryptPos(env, raw) : null;
   const merged = mergePositions(cleanPositions(prev?.positions), incoming);
+  // Skip the database write when nothing changed: an older or repeated position
+  // must not cost a row write.
+  if (prev && JSON.stringify(cleanPositions(prev.positions)) === JSON.stringify(merged)) {
+    return json({ ok: true, updatedAt: prev.updatedAt || Date.now(), count: Object.keys(merged).length, positions: merged });
+  }
   const payload = { positions: merged, updatedAt: Date.now() };
   await setSetting(env, posSettingKey(session), await encryptPos(env, payload));
   return json({ ok: true, updatedAt: payload.updatedAt, count: Object.keys(merged).length, positions: merged });

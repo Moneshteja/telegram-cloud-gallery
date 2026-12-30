@@ -3,10 +3,13 @@
 import { useCallback, useEffect, useState } from "react";
 import Spinner from "../../../components/Spinner";
 import { backend } from "../backend";
+import { formatSize } from "../../../lib/format";
+import { readSizeTotals, type SizeTotals } from "../sizeTotals";
 import type { StatusResponse, YearCount } from "../types";
 
 export default function Charts({ onSiteLogout }: { onSiteLogout: () => Promise<void> | void }) {
   const [status, setStatus] = useState<StatusResponse | null>(null);
+  const [sizes, setSizes] = useState<SizeTotals | null>(null);
   const [years, setYears] = useState<YearCount[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -17,6 +20,7 @@ export default function Charts({ onSiteLogout }: { onSiteLogout: () => Promise<v
     try {
       const s = await backend.getStatus();
       setStatus(s);
+      setSizes(await readSizeTotals());
       if (s.chat) setYears(await backend.getTimeline());
       else setYears([]);
     } catch (e) {
@@ -39,6 +43,17 @@ export default function Charts({ onSiteLogout }: { onSiteLogout: () => Promise<v
   }
 
   const totals = status?.totals;
+  const sizeText = (bytes: number | undefined) => (bytes && bytes > 0 ? formatSize(bytes) : "0 B");
+  const totalRows = totals
+    ? [
+        { label: "Photos", count: totals.photos, size: sizes?.photos },
+        { label: "Videos", count: totals.videos, size: sizes?.videos },
+        { label: "Audio", count: totals.audios || 0, size: sizes?.audios },
+        { label: "Documents", count: totals.documents || 0, size: sizes?.documents },
+        { label: "APK", count: totals.apks || 0, size: sizes?.apks },
+        { label: "Other", count: totals.others || 0, size: sizes?.others },
+      ]
+    : [];
   const maxYearCount = Math.max(1, ...years.map((y) => y.count));
 
   return (
@@ -47,7 +62,7 @@ export default function Charts({ onSiteLogout }: { onSiteLogout: () => Promise<v
         <div className="brand">
           <div className="brand-text">
             <div className="brand-title">Charts</div>
-            <div className="brand-sub">Media counts by type and year</div>
+            <div className="brand-sub">Media counts and sizes by type and year</div>
           </div>
         </div>
         <div className="header-actions">
@@ -63,15 +78,34 @@ export default function Charts({ onSiteLogout }: { onSiteLogout: () => Promise<v
         <section className="card" style={{ margin: 16, padding: 16 }}>
           <h3>Totals</h3>
           {totals ? (
-            <ul style={{ paddingLeft: 18 }}>
-              <li>Total: {totals.total.toLocaleString()}</li>
-              <li>Photos: {totals.photos.toLocaleString()}</li>
-              <li>Videos: {totals.videos.toLocaleString()}</li>
-              <li>Audio: {(totals.audios || 0).toLocaleString()}</li>
-              <li>Documents: {(totals.documents || 0).toLocaleString()}</li>
-              <li>APK: {(totals.apks || 0).toLocaleString()}</li>
-              <li>Other: {(totals.others || 0).toLocaleString()}</li>
-            </ul>
+            <>
+              <table className="totals-table">
+                <thead>
+                  <tr>
+                    <th>Type</th>
+                    <th className="num">Files</th>
+                    <th className="num">Size</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {totalRows.map((row) => (
+                    <tr key={row.label}>
+                      <td>{row.label}</td>
+                      <td className="num">{row.count.toLocaleString()}</td>
+                      <td className="num">{sizeText(row.size)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <th>Total</th>
+                    <td className="num">{totals.total.toLocaleString()}</td>
+                    <td className="num">{sizeText(sizes?.total)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+              <p className="totals-note">Sizes come from the Telegram file info. A file without a size counts as 0 B.</p>
+            </>
           ) : (
             <p>No data yet.</p>
           )}

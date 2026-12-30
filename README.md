@@ -41,12 +41,31 @@ A private photo and video gallery that shows the media a Telegram **bot** or a *
 - For each created account the server stores: username, password hash, role, created time, last sign-in time, last sign-in IP address and browser text, plus the last 20 sign-ins. The owner and admins see this in **Users**.
 - Telegram accounts (sessions and chosen chats) are saved per site account through `/api/tg`, encrypted with a key made from `sessionSecret`. Each user can read only their own. Bot tokens, media lists, previews and files stay in each user's browser.
 
+## Security
+
+- **Passwords:** stored only as PBKDF2-SHA256 hashes (100,000 iterations, random salt). Plain passwords are never saved.
+- **Sign-in limits:** sign-in allows 30 tries per 10 minutes per IP address; sign-up allows 20 per hour per IP address. Over the limit the worker answers `429` with `Retry-After`. Counters live in the D1 `rate_limits` table.
+- **Security headers:** every worker response (API, page files, redirects, errors) sends Content-Security-Policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy` (camera, microphone and location off) and `Strict-Transport-Security` (HSTS, one year).
+- **Origins:** cross-origin calls are allowed only from `https://moneshteja.github.io` (plus `ALLOWED_ORIGINS` if set). POST and DELETE calls must come from the same site or an allowed origin.
+- **Errors:** unexpected server errors are written to the Cloudflare log only. The browser gets a short generic message with no stack trace or file details. Debug mode is off.
+- **Old code removed:** the unused Next.js server (`app/api`, old pages, old server `lib/` and `components/`) and the `next` and `telegram` packages were deleted. `npm audit --omit=dev` reports 0 vulnerabilities.
+
+## Owner checklist (do these in Cloudflare and GitHub)
+
+1. **Secret `AUTH_CONFIG`** on the Cloudflare site (Settings → Environment variables / secrets): JSON with `username`, `password`, `sessionSecret`. Without it login answers `503`. To end all old sessions, change the password or `sessionSecret` there and sign in again.
+2. **Variable `ALLOWED_ORIGINS`** (optional): comma-separated extra page addresses that may call the API. The default allows `https://moneshteja.github.io` only.
+3. **Daily backups:** turn on D1 Time Travel / scheduled backups in the Cloudflare dashboard for the `DB` database. Cloudflare keeps these only after you turn them on.
+4. **HTTPS:** turn on **Always Use HTTPS** (and Automatic HTTPS Rewrites) for the site address in Cloudflare. The worker also sends HSTS.
+5. **Redeploy the worker** after worker changes: build with `npm run build:web` (no `CG_API_BASE`), then deploy `web-dist/site.manifest.json` to the Cloudflare site (preview first, then production). The GitHub Pages workflow deploys only the static page files.
+6. **Old data cleanup (optional):** old D1 media rows, chat rows and R2 files from earlier versions are no longer read and can be deleted.
+7. **Android signing key:** rotate the old keystore, then set the GitHub secrets `ANDROID_SIGNING_KEYSTORE_BASE64` and `ANDROID_SIGNING_KEYSTORE_PASSWORD` (see `SECURITY-REVIEW.md`).
+
 ## How it is hosted
 
 Two parts:
 
 1. **Static page files** (GitHub Pages): `https://moneshteja.github.io/telegram-cloud-gallery/` serves the files built from `web/src/`. The repository `Moneshteja/telegram-cloud-gallery` holds the source; the GitHub Actions workflow `.github/workflows/pages.yml` runs `npm ci`, `npm run build:web` with `CG_API_BASE` set to the Cloudflare address, and publishes the built files. All page paths are relative, so they work under the `/telegram-cloud-gallery/` folder.
-2. **Sign-in server** (Cloudflare through Freebuff Sites): `web/worker/index.mjs` serves the sign-in API (`/api/login`, `/api/register`, `/api/logout`, `/api/session`, `/api/users`). It uses the D1 `settings` table for the user list and for the encrypted Telegram account sync (`tg:<username>`). It does not store bots, media or files.
+2. **Sign-in server** (Cloudflare through Freebuff Sites): `web/worker/index.mjs` serves the sign-in API (`/api/login`, `/api/register`, `/api/logout`, `/api/session`, `/api/users`). It uses the D1 `settings` table for the user list and for the encrypted Telegram account sync (`tg:<username>`), and the D1 `rate_limits` table for sign-in and sign-up limits. Both tables are created on first use. It does not store bots, media or files.
 
 The GitHub Pages page calls the Cloudflare API by its full address. Sign-in uses a signed token kept in the browser (`Authorization: Bearer …`) instead of a cookie, so browsers that block cross-site cookies (Safari on iPhone) still work. Cross-origin calls are allowed only from `https://moneshteja.github.io` (which covers the `/telegram-cloud-gallery/` page) (add more with the `ALLOWED_ORIGINS` environment value, comma-separated). The Cloudflare site itself also serves the same app at its own address.
 
@@ -79,9 +98,7 @@ GitHub Pages deploy: push to `main` in `Moneshteja/telegram-cloud-gallery`, or r
 
 `web/dev-test/` has a fake Telegram Bot API server and a local Wrangler config for the old local server flow. `register-test.mjs` tests the sign-in worker.
 
-## Legacy files in this repo
+## Other files in this repo
 
-These are older versions and are not used by the hosted website:
-
-- **Next.js server** (`app/`, `lib/`, `components/`): the earlier phone-number (GramJS) version. Build with `npm run build:next`.
+- **Old Next.js server — removed.** The earlier phone-number (GramJS) server was deleted: `app/api/**`, the old Next.js pages (`app/layout.tsx`, `app/page.tsx`), `next.config.ts`, the old server code in `lib/` and the old UI files in `components/`. The `next` and `telegram` packages and the `build:next` script were removed too. Only files still used by the web and mobile builds remain: `app/globals.css`, `components/Spinner.tsx`, `components/icons.tsx`, `lib/format.ts`. Do not bring the old server back; the hosted site uses only the static web app and the Cloudflare worker.
 - **Android APK** (`android/`, `mobile/`): the on-phone bot app. Build it with `bash android/build-apk.sh`. The signing keystore and built APK are not in this repo. For release builds, supply the signing key through `ANDROID_SIGNING_KEYSTORE` / `ANDROID_SIGNING_KEYSTORE_BASE64` and `ANDROID_SIGNING_KEYSTORE_PASSWORD` (see `SECURITY-REVIEW.md`).

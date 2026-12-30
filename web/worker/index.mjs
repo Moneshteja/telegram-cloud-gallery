@@ -14,6 +14,29 @@ const SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 )`;
 
+const RATE_LIMITS_SQL = `CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  reset_at INTEGER NOT NULL
+)`;
+
+// Sent on every response to reduce the risk of script injection and framing.
+const SECURITY_HEADERS = {
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+};
+
+function withSecurityHeaders(response) {
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) headers.set(name, value);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 /* ------------------------------ errors ------------------------------ */
 
 class HttpError extends Error {
@@ -196,6 +219,34 @@ function passwordProblem(password) {
   if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
     return "Password must include an uppercase letter, a lowercase letter and a number.";
   }
+  return null;
+}
+
+// Per-IP limit for sign-in and sign-up to stop bots from guessing passwords.
+async function checkAuthRateLimit(request, env, name, max, windowMs) {
+  const ip =
+    request.headers.get("CF-Connecting-IP") ||
+    (request.headers.get("X-Forwarded-For") || "").split(",")[0].trim() ||
+    "unknown";
+  const key = `rl:${name}:${ip}`;
+  const now = Date.now();
+  await ensureSchema(env);
+  const row = await env.DB.prepare("SELECT count, reset_at FROM rate_limits WHERE key = ?").bind(key).first();
+  if (!row || Number(row.reset_at) <= now) {
+    await env.DB.prepare(
+      "INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = excluded.reset_at",
+    )
+      .bind(key, now + windowMs)
+      .run();
+    return null;
+  }
+  if (Number(row.count) >= max) {
+    const retry = Math.max(1, Math.ceil((Number(row.reset_at) - now) / 1000));
+    return json({ error: "Too many attempts. Wait a few minutes and try again.", code: "RATE_LIMITED" }, 429, {
+      "Retry-After": String(retry),
+    });
+  }
+  await env.DB.prepare("UPDATE rate_limits SET count = count + 1 WHERE key = ?").bind(key).run();
   return null;
 }
 
@@ -549,6 +600,8 @@ async function handlePosSave(request, env) {
 
 async function handleLogin(request, env) {
   if (!originAllowed(request, env)) return json({ error: "This request is not allowed.", code: "BAD_ORIGIN" }, 403);
+  const limited = await checkAuthRateLimit(request, env, "login", 30, 10 * 60 * 1000);
+  if (limited) return limited;
   const body = await readJson(request);
   const username = String(body.username ?? "").trim().slice(0, 200);
   const password = String(body.password ?? "").slice(0, 400);
@@ -591,6 +644,8 @@ async function handleLogin(request, env) {
 
 async function handleRegister(request, env) {
   if (!originAllowed(request, env)) return json({ error: "This request is not allowed.", code: "BAD_ORIGIN" }, 403);
+  const limited = await checkAuthRateLimit(request, env, "register", 20, 60 * 60 * 1000);
+  if (limited) return limited;
   let cfg;
   try {
     cfg = authConfig(env);
@@ -796,12 +851,10 @@ let schemaPromise = null;
 async function ensureSchema(env) {
   if (!env.DB) throw new HttpError(500, "The database is not set up.", "NO_DATABASE");
   if (!schemaPromise) {
-    schemaPromise = env.DB.prepare(SCHEMA_SQL)
-      .run()
-      .catch((e) => {
-        schemaPromise = null;
-        throw e;
-      });
+    schemaPromise = env.DB.batch([env.DB.prepare(SCHEMA_SQL), env.DB.prepare(RATE_LIMITS_SQL)]).catch((e) => {
+      schemaPromise = null;
+      throw e;
+    });
   }
   await schemaPromise;
 }
@@ -843,33 +896,37 @@ export default {
             res = json({ error: "The server could not complete the request. Try again.", code: "SERVER_ERROR" }, 500);
           }
         }
-        return withCors(res, cors);
+        return withSecurityHeaders(withCors(res, cors));
       }
 
       const authed = await getSession(request, env);
       const isAsset = ASSET_PATHS.has(path) || path.startsWith("/assets/");
 
-      if (isAsset) return serveAsset(request, env);
+      if (isAsset) return withSecurityHeaders(await serveAsset(request, env));
 
       if (path === "/login") {
-        if (authed) return redirect("/", 302);
+        if (authed) return withSecurityHeaders(redirect("/", 302));
         const indexUrl = new URL(url.origin);
         indexUrl.pathname = "/index.html";
-        return serveAsset(new Request(indexUrl.toString(), { method: request.method, headers: request.headers }), env);
+        return withSecurityHeaders(
+          await serveAsset(new Request(indexUrl.toString(), { method: request.method, headers: request.headers }), env),
+        );
       }
 
       if (!authed) {
-        if (request.method === "GET" || request.method === "HEAD") return redirect("/login", 302);
-        return json({ error: "Sign in first.", code: "UNAUTHENTICATED" }, 401);
+        if (request.method === "GET" || request.method === "HEAD") return withSecurityHeaders(redirect("/login", 302));
+        return withSecurityHeaders(json({ error: "Sign in first.", code: "UNAUTHENTICATED" }, 401));
       }
 
-      return serveAsset(request, env);
+      return withSecurityHeaders(await serveAsset(request, env));
     } catch (e) {
       console.error("Request error:", e);
-      return new Response("The server could not complete the request. Try again.", {
-        status: 500,
-        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
-      });
+      return withSecurityHeaders(
+        new Response("The server could not complete the request. Try again.", {
+          status: 500,
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+        }),
+      );
     }
   },
 };

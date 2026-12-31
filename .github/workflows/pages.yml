@@ -54,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -f dist/CloudGallery.apk ]; then
-            gh release upload apk-v3.0 dist/CloudGallery.apk --clobber
+            gh release upload apk-v3.0 dist/CloudGallery.apk.clober
           else
             echo "No APK built; skipping release upload."
           fi
@@ -67,4 +67,4 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
-# publish 20261231d
+# publish 20261231e

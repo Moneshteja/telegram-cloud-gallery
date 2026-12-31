@@ -1,5 +1,3 @@
-# Publish split-file change.
-# Builds the web app and the APK, then deploys the site to GitHub Pages on each push to main.
 name: Deploy web app to GitHub Pages
 
 on:
@@ -69,3 +67,4 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+# publish 20261231c

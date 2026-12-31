@@ -282,7 +282,8 @@ function msgKey(accountId: string, chatId: string, id: number): string {
   return `${accountId}:${chatId}:${id}`;
 }
 async function fetchMessagesBatch(accountId: string, chatId: string, ids: number[]): Promise<void> {
-  const missing = ids.filter((id) => !messageCache.has(msgKey(accountId, chatId, id)));
+  // A missing message is not kept as an empty entry, so a later call can try again.
+  const missing = ids.filter((id) => !messageCache.get(msgKey(accountId, chatId, id)));
   if (!missing.length) return;
   const acc = accounts.get(accountId);
   if (!acc) return;
@@ -293,10 +294,11 @@ async function fetchMessagesBatch(accountId: string, chatId: string, ids: number
   for (let i = 0; i < missing.length; i += 100) chunks.push(missing.slice(i, i + 100));
   for (const ch of chunks) {
     const msgs = await c.getMessages(entity, { ids: ch });
-    const arr = Array.isArray(msgs) ? msgs : [];
-    for (const m of arr) messageCache.set(msgKey(accountId, chatId, m.id), m);
+    const arr = Array.isArray(msgs) ? msgs : msgs ? [msgs as any] : [];
+    for (const m of arr) if (m && m.id) messageCache.set(msgKey(accountId, chatId, m.id), m);
     for (const id of ch) {
-      if (!messageCache.has(msgKey(accountId, chatId, id))) messageCache.set(msgKey(accountId, chatId, id), null);
+      const k = msgKey(accountId, chatId, id);
+      if (!messageCache.get(k)) messageCache.delete(k);
     }
   }
 }
@@ -1522,10 +1524,31 @@ async function serveStreamRange(
       // Normal video: old single-file path. No split checks here.
       await fetchMessagesBatch(accountId, compositeChatId, [messageId]);
       fileMsg = getCachedMessage(accountId, compositeChatId, messageId);
-      if (!fileMsg) throw new Error("This video is not available anymore.");
+      if (!fileMsg) {
+        // Try one direct fetch before we give up.
+        try {
+          const entity = await resolveEntity(acc, rawChatIdOf(compositeChatId));
+          const msgs = await client!.getMessages(entity, { ids: [messageId] });
+          const one = Array.isArray(msgs) ? msgs[0] : msgs;
+          if (one && one.id) {
+            messageCache.set(msgKey(accountId, compositeChatId, messageId), one);
+            fileMsg = one;
+          }
+        } catch (e) {
+          console.warn("CG stream: message fetch failed.", e);
+        }
+      }
+      if (!fileMsg) {
+        console.warn("CG stream: message not found.", { accountId, compositeChatId, messageId });
+        throw new Error("This video is not available anymore.");
+      }
       if (stopped) return;
       file = streamFileOf(fileMsg, client!);
-      if (!file) throw new Error("This video is not available anymore.");
+      if (!file) {
+        const doc0 = fileMsg?.media?.document || fileMsg?.document;
+        console.warn("CG stream: message has no video file.", { compositeChatId, messageId, className: fileMsg?.className, media: fileMsg?.media?.className, docId: doc0?.id });
+        throw new Error("This video is not available anymore.");
+      }
     }
     console.info("CG stream: range start", { start, end, totalSize, split: splitMode, parts: splitMode ? fileParts.length : 1, bps: Math.round(bps), chunkSize });
     await pump();

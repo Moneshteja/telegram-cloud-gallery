@@ -1239,7 +1239,6 @@ async function serveStreamRange(
   }
 
   function finish(): void {
-    streamErrors.delete(key);
     stop({ type: "done" });
   }
 
@@ -1372,7 +1371,8 @@ async function serveStreamRange(
         }
         const info = locateChunk(pos);
         if (!info) {
-          finish();
+          if (pos >= rangeEnd) finish();
+          else fail(new Error("The video data is not complete. Try again."));
           return;
         }
         if (!currentPart || currentPart.key !== info.cacheKey) {
@@ -1382,7 +1382,8 @@ async function serveStreamRange(
         }
         const offsetInPart = info.offsetInChunk;
         if (offsetInPart >= currentPart.bytes.length) {
-          finish();
+          if (pos >= rangeEnd) finish();
+          else fail(new Error("Telegram returned less video data than expected. Try again."));
           return;
         }
         const take = Math.min(
@@ -1437,11 +1438,15 @@ async function serveStreamRange(
     client = await ensureClient(acc);
     if (stopped) return;
     let partIds: number[] = [messageId];
+    let partRows: any[] = [];
     try {
-      const row = await getByKey<any>("media", key);
-      if (row?.splitGroup) {
-        const siblings = await splitPartRows(accountId, compositeChatId, String(row.splitGroup));
-        if (siblings.length > 1) partIds = siblings.map((r) => Number(r.messageId));
+      const first = await getByKey<any>("media", key);
+      if (first?.splitGroup) {
+        const siblings = await splitPartRows(accountId, compositeChatId, String(first.splitGroup));
+        if (siblings.length > 1) {
+          partIds = siblings.map((r) => Number(r.messageId));
+          partRows = siblings;
+        }
       }
     } catch {
       /* use the single item */
@@ -1451,21 +1456,33 @@ async function serveStreamRange(
     if (!fileMsg) throw new Error("This video is not available anymore.");
     if (stopped) return;
     fileParts = [];
-    for (const id of partIds) {
+    for (let i = 0; i < partIds.length; i += 1) {
+      const id = partIds[i];
       const msg = getCachedMessage(accountId, compositeChatId, id);
       const sf = msg ? streamFileOf(msg, client) : null;
-      if (sf) fileParts.push({ id, file: sf, size: sf.size });
+      if (!sf) continue;
+      let size = sf.size;
+      if (partIds.length > 1) {
+        // Use the saved byte size of each part when it is known.
+        const rowPart = Number(partRows[i]?.splitBytes || 0);
+        if (rowPart > 0) size = rowPart;
+        else if (!(size > 0)) size = Number(partRows[i]?.size || 0);
+      }
+      fileParts.push({ id, file: sf, size });
     }
     if (!fileParts.length) throw new Error("This video is not available anymore.");
     if (fileParts.length === 1) {
-      if (fileParts[0].size <= 0 && totalSize > 0) fileParts[0].size = totalSize;
+      // One file: the size from the player is the exact size it asked for.
+      if (totalSize > 0) fileParts[0].size = totalSize;
     } else {
       // Keep the join exact: the parts must add up to the size the player asked for.
       let remaining = totalSize;
       for (const p of fileParts) {
+        if (!(p.size > 0)) throw new Error("This video is not complete. Send it again.");
         if (remaining > 0 && p.size > remaining) p.size = remaining;
         remaining -= p.size;
       }
+      if (remaining > 0) throw new Error("This video is not complete. Send it again.");
     }
     file = fileParts[0].file;
     console.info("CG stream: range start", { start, end, totalSize, parts: fileParts.length, bps: Math.round(bps), chunkSize });

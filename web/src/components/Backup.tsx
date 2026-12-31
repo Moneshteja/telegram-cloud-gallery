@@ -40,6 +40,32 @@ type FolderChatMap = Record<string, FolderChat>;
 
 const FOLDER_CHATS_KEY = "backup_folder_chats";
 const BOT_CHATS_KEY = "backup_bot_chats";
+const FOLDER_ENABLED_KEY = "backup_folder_enabled";
+
+// Saved on/off choice for each folder. A folder with no saved value is on.
+function loadFolderEnabled(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(FOLDER_ENABLED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as any)) {
+      if (typeof v === "boolean") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveFolderEnabled(map: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(FOLDER_ENABLED_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+}
 
 function loadFolderChats(): FolderChatMap {
   try {
@@ -248,6 +274,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     return list;
   });
   const [folderChats, setFolderChats] = useState<FolderChatMap>(() => loadFolderChats());
+  const [folderEnabled, setFolderEnabled] = useState<Record<string, boolean>>(() => loadFolderEnabled());
 
   // Account state
   const [accountStatus, setAccountStatus] = useState<StatusResponse | null>(null);
@@ -271,6 +298,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
   // Progress of the one file that is being sent now: bytes sent and total bytes.
   const [fileProgress, setFileProgress] = useState<{ name: string; loaded: number; total: number } | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  // Aborts only the file that is being sent now.
+  const cancelRef = useRef<AbortController | null>(null);
   const progressEmitRef = useRef(0);
   function emitFileProgress(name: string, loaded: number, total: number, force = false): void {
     const now = Date.now();
@@ -353,6 +383,16 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setFolderChats(next);
   }
 
+  function isFolderEnabled(key: string): boolean {
+    return folderEnabled[key] !== false;
+  }
+
+  function setFolderEnabledKey(key: string, on: boolean): void {
+    const next: Record<string, boolean> = { ...folderEnabled, [key]: on };
+    saveFolderEnabled(next);
+    setFolderEnabled(next);
+  }
+
   function clearFolderChatKeys(prefix: string, onlyKey?: string): void {
     const next: FolderChatMap = { ...folderChats };
     let changed = false;
@@ -394,12 +434,17 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }
 
-  const hasGrantedFolder = folderHandles.length > 0 && folderHandles.some((_, i) => permissions[i] === "granted");
-  const hasAnyFolder = useAndroidFolders ? androidFolders.length > 0 : folderHandles.length > 0;
-  const hasGrantedAny = useAndroidFolders ? androidFolders.length > 0 : hasGrantedFolder;
+  // Only folders with a tick are used for this backup run.
+  const enabledAndroidFolders = androidFolders.filter((f) => isFolderEnabled(androidFolderKey(f.id)));
+  const enabledFsFolders = folderHandles
+    .map((handle, index) => ({ handle, index }))
+    .filter(({ handle }) => isFolderEnabled(fsFolderKey(handle)));
+  const hasGrantedFolder = enabledFsFolders.some(({ index }) => permissions[index] === "granted");
+  const hasAnyFolder = useAndroidFolders ? enabledAndroidFolders.length > 0 : enabledFsFolders.length > 0;
+  const hasGrantedAny = useAndroidFolders ? enabledAndroidFolders.length > 0 : hasGrantedFolder;
   const missingFolderChat = useAndroidFolders
-    ? androidFolders.some((f) => !chatForFolder(androidFolderKey(f.id)))
-    : folderHandles.some((h) => !chatForFolder(fsFolderKey(h)));
+    ? enabledAndroidFolders.some((f) => !chatForFolder(androidFolderKey(f.id)))
+    : enabledFsFolders.some(({ handle }) => !chatForFolder(fsFolderKey(handle)));
   const foldersUseChats = useAndroidFolders || supportsFsAccess;
   const autoReady = (mode === "bot" ? botConnected : accountConnected) && !missingFolderChat;
 
@@ -879,24 +924,29 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
   // Upload. folderKey picks the chat of that folder. No key uses the top chat.
   // onProgress gets (bytes sent, total bytes) of this file, over all its parts.
-  async function uploadOne(file: File, folderKey?: string, onProgress?: (loaded: number, total: number) => void): Promise<{ ok: boolean; error: string }> {
+  async function uploadOne(file: File, folderKey?: string, onProgress?: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<{ ok: boolean; error: string }> {
+    if (signal?.aborted) return { ok: false, error: "Cancelled." };
     const target = folderKey !== undefined ? chatForFolder(folderKey) : fallbackChat;
     if (!target) return { ok: false, error: "Choose a backup chat first." };
     if (mode === "bot") {
       const saved = localBot.loadBackupBot();
       if (!saved) return { ok: false, error: "Connect a bot first." };
       try {
-        return await localBot.sendBackupFile(saved.token, target.id, file, file.name, onProgress);
+        return await localBot.sendBackupFile(saved.token, target.id, file, file.name, onProgress, signal);
       } catch (e) {
+        if (signal?.aborted) return { ok: false, error: "Cancelled." };
         return { ok: false, error: e instanceof Error ? e.message : "Upload failed." };
       }
     }
     // account mode
     try {
-      await sendBackupFile(target.id, file, activeAccountId, onProgress);
+      await sendBackupFile(target.id, file, activeAccountId, onProgress, signal);
       return { ok: true, error: "" };
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Upload failed.";
+      if (signal?.aborted || /^Cancelled\.$/.test(msg)) {
+        return { ok: false, error: "Cancelled." };
+      }
       if (/can'?t write in this chat/i.test(msg) || /CHAT_WRITE_FORBIDDEN/i.test(msg) || /PEER_ID_INVALID/i.test(msg)) {
         return { ok: false, error: "Cannot write to this chat. Pick a chat you can send to (Saved Messages or a group you can post in)." };
       }
@@ -908,6 +958,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     const b = getAndroidBridge();
     if (!b) return true;
     if (!androidFolders.length) return true;
+    if (!enabledAndroidFolders.length) {
+      setMessage("No folders selected for backup. Tick at least one folder.");
+      return true;
+    }
     if (mode === "bot" && !botConnected) return true;
     if (mode === "account" && !accountConnected) return true;
 
@@ -919,7 +973,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const sent = loadSent();
       const entries: { folderId: string; file: AndroidFile; sig: string; key: string }[] = [];
       let totalFound = 0;
-      for (const folder of androidFolders) {
+      for (const folder of enabledAndroidFolders) {
         let list: AndroidFile[] = [];
         try {
           const parsed = JSON.parse(b.listBackupFolderFiles(folder.id) || "[]");
@@ -953,16 +1007,26 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         if (b && typeof b.showBackupProgress === "function") b.showBackupProgress(i, entries.length, item.file.name);
         let ok = false;
         let err = "";
+        const ctrl = new AbortController();
+        cancelRef.current = ctrl;
+        setCancelling(false);
         try {
           const file = await readAndroidFile(b, item.folderId, item.file);
-          emitFileProgress(item.file.name, 0, file.size, true);
-          const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total));
-          ok = res.ok;
-          err = res.error;
-          if (ok) emitFileProgress(item.file.name, file.size, file.size, true);
+          if (ctrl.signal.aborted) {
+            ok = false;
+            err = "Cancelled.";
+          } else {
+            emitFileProgress(item.file.name, 0, file.size, true);
+            const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal);
+            ok = res.ok;
+            err = res.error;
+            if (ok) emitFileProgress(item.file.name, file.size, file.size, true);
+          }
         } catch (e) {
           ok = false;
-          err = e instanceof Error ? e.message : "Could not read the file.";
+          err = ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Could not read the file.";
+        } finally {
+          if (cancelRef.current === ctrl) cancelRef.current = null;
         }
         if (ok) {
           sent.add(item.sig);
@@ -1009,6 +1073,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   async function runBackupAll(auto = false): Promise<boolean> {
     if (useAndroidFolders) return runAndroidBackup(auto);
     if (!folderHandles.length) return true;
+    if (!enabledFsFolders.length) {
+      setMessage("No folders selected for backup. Tick at least one folder.");
+      return true;
+    }
     if (mode === "bot" && !botConnected) return true;
     if (mode === "account" && !accountConnected) return true;
 
@@ -1023,8 +1091,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       if (!auto) {
         const nextPerms = [...permissions];
         while (nextPerms.length < folderHandles.length) nextPerms.push("prompt");
-        for (let i = 0; i < folderHandles.length; i += 1) {
-          const handle = folderHandles[i];
+        for (const { handle, index: i } of enabledFsFolders) {
           let perm = "prompt";
           try {
             perm = await handle.queryPermission({ mode: "readwrite" });
@@ -1052,8 +1119,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       const sent = loadSent();
       const allEntries: Array<FileEntry & { key: string }> = [];
-      for (let i = 0; i < folderHandles.length; i += 1) {
-        const handle = folderHandles[i];
+      for (const { handle, index: i } of enabledFsFolders) {
         if ((effectivePerms[i] || "prompt") !== "granted") continue;
         const key = fsFolderKey(handle);
         for (const entry of await collectFiles(handle)) allEntries.push({ ...entry, key });
@@ -1077,7 +1143,18 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         const entry = entries[i];
         setProgress({ done: i, total: entries.length, current: entry.file.name });
         emitFileProgress(entry.file.name, 0, entry.file.size, true);
-        const { ok, error: err } = await uploadOne(entry.file, entry.key, (loaded, total) => emitFileProgress(entry.file.name, loaded, total));
+        const ctrl = new AbortController();
+        cancelRef.current = ctrl;
+        setCancelling(false);
+        let res: { ok: boolean; error: string } = { ok: false, error: "Upload failed." };
+        try {
+          res = await uploadOne(entry.file, entry.key, (loaded, total) => emitFileProgress(entry.file.name, loaded, total), ctrl.signal);
+        } catch (e) {
+          res = { ok: false, error: ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Upload failed." };
+        } finally {
+          if (cancelRef.current === ctrl) cancelRef.current = null;
+        }
+        const { ok, error: err } = res;
         if (ok) emitFileProgress(entry.file.name, entry.file.size, entry.file.size, true);
         if (ok) {
           sent.add(fileSignature(entry.file));
@@ -1144,7 +1221,18 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const file = toSend[i];
       setProgress({ done: i, total: toSend.length, current: file.name });
       emitFileProgress(file.name, 0, file.size, true);
-      const { ok, error: err } = await uploadOne(file, undefined, (loaded, total) => emitFileProgress(file.name, loaded, total));
+      const ctrl = new AbortController();
+      cancelRef.current = ctrl;
+      setCancelling(false);
+      let res: { ok: boolean; error: string } = { ok: false, error: "Upload failed." };
+      try {
+        res = await uploadOne(file, undefined, (loaded, total) => emitFileProgress(file.name, loaded, total), ctrl.signal);
+      } catch (e) {
+        res = { ok: false, error: ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Upload failed." };
+      } finally {
+        if (cancelRef.current === ctrl) cancelRef.current = null;
+      }
+      const { ok, error: err } = res;
       if (ok) emitFileProgress(file.name, file.size, file.size, true);
       if (ok) {
         sent.add(fileSignature(file));
@@ -1172,7 +1260,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     if (autoStartPending) {
       return;
     }
-    if (useAndroidFolders ? !androidFolders.length : !folderHandles.length || !supportsFsAccess) {
+    if (useAndroidFolders ? !enabledAndroidFolders.length : !enabledFsFolders.length || !supportsFsAccess) {
       notifyAndroidBackupIdle();
       return;
     }
@@ -1198,8 +1286,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       if (!isBackupDue(now, autoTime, lastRun, lastAttempt)) { notifyAndroidBackupIdle(); return; }
       const allGrantedNow = useAndroidFolders
-        ? androidFolders.length > 0
-        : folderHandles.length > 0 && folderHandles.length === permissions.length && permissions.every((p) => p === "granted");
+        ? enabledAndroidFolders.length > 0
+        : enabledFsFolders.length > 0 && enabledFsFolders.every(({ index }) => permissions[index] === "granted");
       if (!allGrantedNow) { notifyAndroidBackupIdle(); return; }
       try {
         localStorage.setItem("backup_last_attempt", today);
@@ -1229,7 +1317,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [autoEnabled, autoTime, autoStartPending, folderHandles, permissions, androidFolders, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
+  }, [autoEnabled, autoTime, autoStartPending, folderHandles, permissions, androidFolders, folderEnabled, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
 
   // Tapping the daily reminder opens the page with ?view=backup&autostart=1.
   // Run today's backup as soon as the page and its data are ready.
@@ -1237,7 +1325,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     if (!autoStartPending || autoStartRanRef.current) return;
     if (useAndroidFolders && !getAndroidBridge()) return;
     if (busy) return;
-    if (useAndroidFolders ? !androidFolders.length : !folderHandles.length) return;
+    if (!hasAnyFolder) return;
     if (!autoReady) return;
     autoStartRanRef.current = true;
     setAutoStartPending(false);
@@ -1512,6 +1600,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           <p>
             Each folder has its own chat selector. A folder sends its files to the chat you pick beside it. A folder without its own chat sends to the top backup chat.
           </p>
+          <p>
+            Untick a folder to skip its files in the backup. Only ticked folders are sent by "Back up now" and the daily auto-backup.
+          </p>
 
           {useAndroidFolders ? (
             <>
@@ -1523,7 +1614,16 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                 <ul style={{ marginTop: 12, paddingLeft: 18 }}>
                   {androidFolders.map((f) => (
                     <li key={f.id} style={{ marginBottom: 6 }}>
-                      <strong>{f.name}</strong>
+                      <label title="Send this folder in the backup">
+                        <input
+                          type="checkbox"
+                          aria-label={`Back up folder ${f.name}`}
+                          checked={isFolderEnabled(androidFolderKey(f.id))}
+                          onChange={(e) => setFolderEnabledKey(androidFolderKey(f.id), e.target.checked)}
+                          disabled={busy}
+                        />{" "}
+                        <strong>{f.name}</strong>
+                      </label>
                       {renderFolderChatPicker(androidFolderKey(f.id))}
                       <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => removeAndroidFolder(f.id)} disabled={busy}>
                         Remove
@@ -1542,7 +1642,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   onClick={() => void runBackupAll(false)}
                   disabled={
                     busy ||
-                    !androidFolders.length ||
+                    !hasAnyFolder ||
                     missingFolderChat ||
                     (mode === "bot" ? !botConnected : !accountConnected)
                   }
@@ -1567,7 +1667,17 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                 <ul style={{ marginTop: 12, paddingLeft: 18 }}>
                   {folderHandles.map((h, i) => (
                     <li key={i} style={{ marginBottom: 6 }}>
-                      <strong>{h.name}</strong> — permission: {permissions[i] || "checking"}
+                      <label title="Send this folder in the backup">
+                        <input
+                          type="checkbox"
+                          aria-label={`Back up folder ${h.name}`}
+                          checked={isFolderEnabled(fsFolderKey(h))}
+                          onChange={(e) => setFolderEnabledKey(fsFolderKey(h), e.target.checked)}
+                          disabled={busy}
+                        />{" "}
+                        <strong>{h.name}</strong>
+                      </label>
+                      {" — "}permission: {permissions[i] || "checking"}
                       {renderFolderChatPicker(fsFolderKey(h))}
                       {permissions[i] !== "granted" ? (
                         <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => void grantFolderPermission(i)} disabled={busy}>
@@ -1591,7 +1701,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   onClick={() => void runBackupAll(false)}
                   disabled={
                     busy ||
-                    !folderHandles.length ||
+                    !hasAnyFolder ||
                     !hasGrantedFolder ||
                     missingFolderChat ||
                     (mode === "bot" ? !botConnected : !accountConnected)
@@ -1689,15 +1799,28 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   <div style={{ fontSize: 13, wordBreak: "break-all" }}>
                     <strong>{fileProgress.name}</strong>
                   </div>
-                  <div
-                    role="progressbar"
-                    aria-label="File upload progress"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={pct}
-                    style={{ height: 10, background: "#e5e7eb", borderRadius: 5, overflow: "hidden", marginTop: 4 }}
-                  >
-                    <div style={{ height: "100%", width: `${pct}%`, background: "#2563eb", transition: "width 0.2s linear" }} />
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+                    <div
+                      role="progressbar"
+                      aria-label="File upload progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={pct}
+                      style={{ height: 10, flex: 1, background: "#e5e7eb", borderRadius: 5, overflow: "hidden" }}
+                    >
+                      <div style={{ height: "100%", width: `${pct}%`, background: "#2563eb", transition: "width 0.2s linear" }} />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setCancelling(true);
+                        cancelRef.current?.abort();
+                      }}
+                      disabled={cancelling}
+                    >
+                      {cancelling ? "Cancelling…" : "Cancel this file"}
+                    </button>
                   </div>
                   <div style={{ fontSize: 12, marginTop: 3 }}>
                     {mbText(loaded)} MB / {mbText(total)} MB ({pct}%)
@@ -1711,7 +1834,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             <ul style={{ marginTop: 8, paddingLeft: 18 }}>
               {results.map((r, i) => (
                 <li key={i} style={{ color: r.ok ? "inherit" : "#b91c1c" }}>
-                  {r.name}: {r.ok ? "sent" : r.error}
+                  {r.name}: {r.ok ? "sent" : r.error === "Cancelled." ? "cancelled" : r.error}
                 </li>
               ))}
             </ul>

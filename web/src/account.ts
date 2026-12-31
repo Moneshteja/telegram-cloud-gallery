@@ -2264,7 +2264,9 @@ async function sendAccountFileWithProgress(
   file: File,
   caption: string,
   onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) throw new Error("Cancelled.");
   const size = file.size;
   if (size <= BIG_UPLOAD_THRESHOLD) {
     await c.sendFile(entity, {
@@ -2273,6 +2275,7 @@ async function sendAccountFileWithProgress(
       caption,
       progressCallback: (p: number) => onProgress?.(Math.min(size, p * size), size),
     });
+    if (signal?.aborted) throw new Error("Cancelled.");
     onProgress?.(size, size);
     return;
   }
@@ -2297,12 +2300,19 @@ async function sendAccountFileWithProgress(
     dcId,
     maxInflight: 2,
     read: readSlice,
+    signal,
     onPart: () => {
       doneParts += 1;
       onProgress?.(Math.min(size, (doneParts / totalParts) * size), size);
     },
-  });
-  await uploader.run();
+  } as any);
+  try {
+    await uploader.run();
+  } catch (e) {
+    if (signal?.aborted) throw new Error("Cancelled.");
+    throw e;
+  }
+  if (signal?.aborted) throw new Error("Cancelled.");
   const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: file.name || "file" });
   try {
     rememberUpload(input, {
@@ -2333,18 +2343,23 @@ async function sendAccountFileWithProgress(
     attributes: attrs.attrs,
     forceFile: true,
   } as any);
+  if (signal?.aborted) throw new Error("Cancelled.");
   await c.invoke(new Api.messages.SendMedia({ peer, message: caption, media } as any));
+  if (signal?.aborted) throw new Error("Cancelled.");
   onProgress?.(size, size);
 }
 
 // Send a backup file. Files over ACCOUNT_PART_SIZE are split into parts with a caption marker.
 // The gallery joins the parts again and plays or downloads them as one file.
+// The signal cancels this file only.
 export async function sendBackupFile(
   chatId: string,
   file: File,
   accountId?: string | null,
   onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) throw new Error("Cancelled.");
   const derived = chatId.includes(":") ? chatId.split(":")[0] : null;
   const chosen = accountId || derived || accountOrder[0];
   const acc = chosen ? accounts.get(chosen) : null;
@@ -2355,7 +2370,7 @@ export async function sendBackupFile(
   const total = file.size;
   onProgress?.(0, total);
   if (total <= ACCOUNT_PART_SIZE) {
-    await sendAccountFileWithProgress(c, entity, file, file.name || "file", onProgress);
+    await sendAccountFileWithProgress(c, entity, file, file.name || "file", onProgress, signal);
     return;
   }
   const displayName = file.name || "file";
@@ -2363,12 +2378,14 @@ export async function sendBackupFile(
   const group = newSplitGroup();
   const count = Math.ceil(total / ACCOUNT_PART_SIZE);
   for (let i = 0; i < count; i += 1) {
+    if (signal?.aborted) throw new Error("Cancelled.");
     const start = i * ACCOUNT_PART_SIZE;
     const end = Math.min(total, start + ACCOUNT_PART_SIZE);
     const partName = partFileName(displayName, i, count);
     const part = new File([file.slice(start, end)], partName, { type: mime });
     const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: ACCOUNT_PART_SIZE, mime, name: displayName });
-    await sendAccountFileWithProgress(c, entity, part, marker, (loaded) => onProgress?.(Math.min(total, start + loaded), total));
+    await sendAccountFileWithProgress(c, entity, part, marker, (loaded) => onProgress?.(Math.min(total, start + loaded), total), signal);
+    if (signal?.aborted) throw new Error("Cancelled.");
     onProgress?.(end, total);
   }
 }

@@ -245,55 +245,22 @@ function Home() {
     </div>
   );
 
-  if (view === "backup") {
-    return (
-      <>
-        {nav}
-        <Backup onSiteLogout={siteLogout} />
-      </>
-    );
-  }
-
-  if (view === "charts") {
-    return (
-      <>
-        {nav}
-        <Charts onSiteLogout={siteLogout} />
-      </>
-    );
-  }
-
-  if (view === "connections") {
-    return (
-      <>
-        {nav}
-        <Connections onRefreshStatus={refresh} onSiteLogout={siteLogout} />
-      </>
-    );
-  }
-
-  if (view === "users") {
-    return (
-      <>
-        {nav}
-        <Users currentUser={currentUser} onSiteLogout={siteLogout} />
-      </>
-    );
-  }
-
-  if (!status.connected) {
-    return (
-      <>
-        {nav}
-        <Setup initialError={status.error} onDone={refresh} onSiteLogout={siteLogout} />
-      </>
-    );
-  }
-
+  // Backup stays mounted on every tab, so a running backup does not stop
+  // when the user opens Gallery or another tab and comes back.
   return (
     <>
       {nav}
-      <Gallery status={status} onRefreshStatus={refresh} onSiteLogout={siteLogout} />
+      <div style={{ display: view === "backup" ? undefined : "none" }}>
+        <Backup onSiteLogout={siteLogout} />
+      </div>
+      {view === "charts" ? <Charts onSiteLogout={siteLogout} /> : null}
+      {view === "connections" ? <Connections onRefreshStatus={refresh} onSiteLogout={siteLogout} /> : null}
+      {view === "users" ? <Users currentUser={currentUser} onSiteLogout={siteLogout} /> : null}
+      {view === "gallery" ? status.connected ? (
+        <Gallery status={status} onRefreshStatus={refresh} onSiteLogout={siteLogout} />
+      ) : (
+        <Setup initialError={status.error} onDone={refresh} onSiteLogout={siteLogout} />
+      ) : null}
     </>
   );
 }

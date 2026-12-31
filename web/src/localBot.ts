@@ -510,13 +510,18 @@ export async function getChatInfo(token: string, chatId: string): Promise<{ id: 
 export type SendProgress = (loaded: number, total: number) => void;
 
 // Upload one form with XMLHttpRequest, so the caller can show upload progress.
-function uploadForm(url: string, form: FormData, onProgress?: (loaded: number, total: number) => void): Promise<BotResponse<unknown>> {
+// The signal aborts the upload when the user cancels the file.
+function uploadForm(url: string, form: FormData, onProgress?: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<BotResponse<unknown>> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("abort"));
+      return;
+    }
     if (typeof XMLHttpRequest === "undefined") {
-      withTimeout(300000, (signal) => fetch(url, { method: "POST", body: form, signal }))
+      withTimeout(300000, (s) => fetch(url, { method: "POST", body: form, signal: s }))
         .then((res) => res.json().catch(() => ({})))
         .then((data) => resolve(data as BotResponse<unknown>))
-        .catch(() => reject(new Error("network")));
+        .catch(() => reject(new Error(signal?.aborted ? "abort" : "network")));
       return;
     }
     const xhr = new XMLHttpRequest();
@@ -525,16 +530,26 @@ function uploadForm(url: string, form: FormData, onProgress?: (loaded: number, t
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress?.(e.loaded, e.total);
     };
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        /* ignore */
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
     xhr.onload = () => {
+      cleanup();
       try {
         resolve(JSON.parse(xhr.responseText || "{}") as BotResponse<unknown>);
       } catch {
         resolve({ ok: false, description: "", error_code: xhr.status } as BotResponse<unknown>);
       }
     };
-    xhr.onerror = () => reject(new Error("network"));
-    xhr.ontimeout = () => reject(new Error("timeout"));
-    xhr.onabort = () => reject(new Error("abort"));
+    xhr.onerror = () => { cleanup(); reject(new Error(signal?.aborted ? "abort" : "network")); };
+    xhr.ontimeout = () => { cleanup(); reject(new Error("timeout")); };
+    xhr.onabort = () => { cleanup(); reject(new Error("abort")); };
     xhr.send(form);
   });
 }
@@ -547,7 +562,9 @@ async function sendBotPart(
   caption: string | undefined,
   onProgress: ((loaded: number, total: number) => void) | undefined,
   allowPhoto: boolean,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; error: string }> {
+  if (signal?.aborted) return { ok: false, error: "Cancelled." };
   const isImage = allowPhoto && String(file.type || "").toLowerCase().startsWith("image/");
   const method = isImage ? "sendPhoto" : "sendDocument";
   const fieldName = isImage ? "photo" : "document";
@@ -556,23 +573,25 @@ async function sendBotPart(
   form.append(fieldName, file, fileName || "file");
   if (caption && caption.trim()) form.append("caption", caption.trim().slice(0, 1024));
   try {
-    const data = await uploadForm(`${API}/bot${token}/${method}`, form, onProgress);
+    const data = await uploadForm(`${API}/bot${token}/${method}`, form, onProgress, signal);
     if (!data || data.ok !== true) {
       return { ok: false, error: botMessage(data?.description || "", data?.error_code ?? 0) };
     }
     return { ok: true, error: "" };
-  } catch {
+  } catch (e) {
+    if (signal?.aborted || (e instanceof Error && e.message === "abort")) return { ok: false, error: "Cancelled." };
     return { ok: false, error: "Cannot reach Telegram. Check your internet connection and try again." };
   }
 }
 
 // Send one backup file to a Telegram chat through the bot, straight from this browser.
 // Files larger than BOT_PART_SIZE are split into parts. Each part is a document with a caption marker.
-export async function sendBackupFile(token: string, chatId: string, file: File, caption?: string, onProgress?: SendProgress): Promise<{ ok: boolean; error: string }> {
+// The signal cancels this file only.
+export async function sendBackupFile(token: string, chatId: string, file: File, caption?: string, onProgress?: SendProgress, signal?: AbortSignal): Promise<{ ok: boolean; error: string }> {
   const total = file.size;
   onProgress?.(0, total);
   if (total <= BOT_PART_SIZE) {
-    const res = await sendBotPart(token, chatId, file, file.name || "file", caption, (loaded) => onProgress?.(loaded, total), true);
+    const res = await sendBotPart(token, chatId, file, file.name || "file", caption, (loaded) => onProgress?.(loaded, total), true, signal);
     if (res.ok) onProgress?.(total, total);
     return res;
   }
@@ -581,13 +600,14 @@ export async function sendBackupFile(token: string, chatId: string, file: File, 
   const group = newSplitGroup();
   const count = Math.ceil(total / BOT_PART_SIZE);
   for (let i = 0; i < count; i += 1) {
+    if (signal?.aborted) return { ok: false, error: "Cancelled." };
     const start = i * BOT_PART_SIZE;
     const end = Math.min(total, start + BOT_PART_SIZE);
     const partName = partFileName(displayName, i, count);
     const part = new File([file.slice(start, end)], partName, { type: mime });
     const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName });
-    const res = await sendBotPart(token, chatId, part, partName, marker, (loaded) => onProgress?.(start + loaded, total), false);
-    if (!res.ok) return { ok: false, error: `Part ${i + 1} of ${count}: ${res.error}` };
+    const res = await sendBotPart(token, chatId, part, partName, marker, (loaded) => onProgress?.(start + loaded, total), false, signal);
+    if (!res.ok) return { ok: false, error: signal?.aborted ? "Cancelled." : `Part ${i + 1} of ${count}: ${res.error}` };
     onProgress?.(end, total);
   }
   return { ok: true, error: "" };

@@ -29,6 +29,69 @@ function deleteAfterBackup(): boolean {
 type AndroidFolder = { id: string; name: string };
 type AndroidFile = { docId: string; name: string; relPath: string; size: number; mtime: number; mime: string };
 
+// One target chat per folder. The top backup chat is the default.
+type FolderChat = { id: string; title: string };
+type FolderChatMap = Record<string, FolderChat>;
+
+const FOLDER_CHATS_KEY = "backup_folder_chats";
+const BOT_CHATS_KEY = "backup_bot_chats";
+
+function loadFolderChats(): FolderChatMap {
+  try {
+    const raw = localStorage.getItem(FOLDER_CHATS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: FolderChatMap = {};
+    for (const [k, v] of Object.entries(parsed as any)) {
+      if (v && typeof (v as any).id === "string" && (v as any).id) {
+        out[k] = { id: String((v as any).id), title: String((v as any).title || (v as any).id) };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveFolderChats(map: FolderChatMap): void {
+  try {
+    localStorage.setItem(FOLDER_CHATS_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadBotChats(): FolderChat[] {
+  try {
+    const raw = localStorage.getItem(BOT_CHATS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((c: any) => c && typeof c.id === "string" && c.id)
+      .map((c: any) => ({ id: String(c.id), title: String(c.title || c.id) }));
+  } catch {
+    return [];
+  }
+}
+
+function saveBotChats(list: FolderChat[]): void {
+  try {
+    localStorage.setItem(BOT_CHATS_KEY, JSON.stringify(list));
+  } catch {
+    /* ignore */
+  }
+}
+
+function fsFolderKey(handle: any): string {
+  return `fs:${String(handle?.name || "")}`;
+}
+
+function androidFolderKey(id: string): string {
+  return `android:${id}`;
+}
+
 function notifyAndroidBackupIdle(): void {
   try {
     const b = getAndroidBridge();
@@ -171,6 +234,15 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     const title = localStorage.getItem("backup_bot_chat_title");
     return id ? { id, title: title || id } : null;
   });
+  const [botChats, setBotChats] = useState<FolderChat[]>(() => {
+    const list = loadBotChats();
+    if (typeof window === "undefined") return list;
+    const id = localStorage.getItem("backup_bot_chat_id");
+    const title = localStorage.getItem("backup_bot_chat_title");
+    if (id && !list.some((c) => c.id === id)) return [{ id, title: title || id }, ...list];
+    return list;
+  });
+  const [folderChats, setFolderChats] = useState<FolderChatMap>(() => loadFolderChats());
 
   // Account state
   const [accountStatus, setAccountStatus] = useState<StatusResponse | null>(null);
@@ -242,6 +314,81 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   });
   const autoStartRanRef = useRef(false);
 
+  // Target chat helpers. A folder with its own chat sends there. Other folders use the top chat.
+  const botConnected = !!botStatus?.connected;
+  const botChat = botStatus?.chat || savedBotChat;
+  const accountConnected = !!accountStatus?.connected;
+  const fallbackChat: FolderChat | null =
+    mode === "bot"
+      ? botChat
+        ? { id: botChat.id, title: botChat.title }
+        : null
+      : backupChatId
+        ? { id: backupChatId, title: backupChatTitle || backupChatId }
+        : null;
+
+  function chatForFolder(key: string): FolderChat | null {
+    return folderChats[key] || fallbackChat;
+  }
+
+  function setFolderChat(key: string, chat: FolderChat | null): void {
+    const next: FolderChatMap = { ...folderChats };
+    if (chat && chat.id) next[key] = chat;
+    else delete next[key];
+    saveFolderChats(next);
+    setFolderChats(next);
+  }
+
+  function clearFolderChatKeys(prefix: string, onlyKey?: string): void {
+    const next: FolderChatMap = { ...folderChats };
+    let changed = false;
+    for (const k of Object.keys(next)) {
+      if (onlyKey !== undefined ? k === onlyKey : k.startsWith(prefix)) {
+        delete next[k];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    saveFolderChats(next);
+    setFolderChats(next);
+  }
+
+  function rememberBotChat(chat: FolderChat, list: FolderChat[] = botChats): FolderChat[] {
+    const next = [chat, ...list.filter((c) => c.id !== chat.id)];
+    saveBotChats(next);
+    setBotChats(next);
+    return next;
+  }
+
+  async function addBotChatForFolder(key: string, rawId: string): Promise<void> {
+    const chatId = rawId.trim();
+    if (!chatId) return;
+    setError(null);
+    try {
+      const saved = localBot.loadBackupBot();
+      if (!saved) {
+        setError("Connect a bot first.");
+        return;
+      }
+      const c = await localBot.getChatInfo(saved.token, chatId);
+      const chat = { id: c.id, title: c.title };
+      rememberBotChat(chat);
+      setFolderChat(key, chat);
+      setMessage(`Folder will send to ${chat.title}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not read that chat.");
+    }
+  }
+
+  const hasGrantedFolder = folderHandles.length > 0 && folderHandles.some((_, i) => permissions[i] === "granted");
+  const hasAnyFolder = useAndroidFolders ? androidFolders.length > 0 : folderHandles.length > 0;
+  const hasGrantedAny = useAndroidFolders ? androidFolders.length > 0 : hasGrantedFolder;
+  const missingFolderChat = useAndroidFolders
+    ? androidFolders.some((f) => !chatForFolder(androidFolderKey(f.id)))
+    : folderHandles.some((h) => !chatForFolder(fsFolderKey(h)));
+  const foldersUseChats = useAndroidFolders || supportsFsAccess;
+  const autoReady = (mode === "bot" ? botConnected : accountConnected) && !missingFolderChat;
+
   // Load bot status from this browser (the backup bot never goes to the server).
   async function fetchBotStatus(silent = false) {
     if (!silent) setBotLoading(true);
@@ -274,6 +421,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         } catch {
           /* ignore */
         }
+        setBotChats((prev) => {
+          if (prev.some((c) => c.id === chat.id)) return prev;
+          const next = [{ id: chat.id, title: chat.title }, ...prev];
+          saveBotChats(next);
+          return next;
+        });
       }
     } catch {
       setBotStatus({ connected: false, user: null, chat: null, stale: false });
@@ -452,6 +605,17 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           localStorage.removeItem("backup_chat_id");
           localStorage.removeItem("backup_chat_title");
         }
+        setFolderChats((prev) => {
+          const next: FolderChatMap = {};
+          let changed = false;
+          for (const [k, v] of Object.entries(prev)) {
+            if (sorted.some((c) => c.id === v.id)) next[k] = v;
+            else changed = true;
+          }
+          if (!changed) return prev;
+          saveFolderChats(next);
+          return next;
+        });
       })
       .catch(() => {
         /* ignore */
@@ -546,6 +710,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       } catch {
         /* ignore */
       }
+      rememberBotChat({ id: c.id, title: c.title });
       setMessage("Backup chat saved.");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Cannot reach Telegram.");
@@ -609,15 +774,18 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   }
 
   async function removeFolder(index: number) {
+    const removed = folderHandles[index];
     const newList = folderHandles.filter((_, i) => i !== index);
     await saveFolderHandles(newList);
     setFolderHandles(newList);
+    if (removed) clearFolderChatKeys("", fsFolderKey(removed));
     setMessage("Folder removed.");
   }
 
   async function removeAllFolders() {
     await clearFolderHandles();
     setFolderHandles([]);
+    clearFolderChatKeys("fs:");
     setMessage("All folders removed.");
   }
 
@@ -650,6 +818,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
     refreshAndroidFolders();
+    clearFolderChatKeys("", androidFolderKey(id));
     setMessage("Folder removed.");
   }
 
@@ -662,6 +831,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
     refreshAndroidFolders();
+    clearFolderChatKeys("android:");
     setMessage("All folders removed.");
   }
 
@@ -693,22 +863,22 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     return new File(parts, entry.name || "file", { type: entry.mime || "" });
   }
 
-  // Upload
-  async function uploadOne(file: File): Promise<{ ok: boolean; error: string }> {
+  // Upload. folderKey picks the chat of that folder. No key uses the top chat.
+  async function uploadOne(file: File, folderKey?: string): Promise<{ ok: boolean; error: string }> {
+    const target = folderKey !== undefined ? chatForFolder(folderKey) : fallbackChat;
+    if (!target) return { ok: false, error: "Choose a backup chat first." };
     if (mode === "bot") {
-      if (!botStatus?.chat) return { ok: false, error: "Choose a backup chat first." };
       const saved = localBot.loadBackupBot();
       if (!saved) return { ok: false, error: "Connect a bot first." };
       try {
-        return await localBot.sendBackupFile(saved.token, botStatus.chat.id, file, file.name);
+        return await localBot.sendBackupFile(saved.token, target.id, file, file.name);
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : "Upload failed." };
       }
     }
     // account mode
-    if (!backupChatId) return { ok: false, error: "Choose a backup chat first." };
     try {
-      await sendBackupFile(backupChatId, file, activeAccountId);
+      await sendBackupFile(target.id, file, activeAccountId);
       return { ok: true, error: "" };
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Upload failed.";
@@ -723,8 +893,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     const b = getAndroidBridge();
     if (!b) return true;
     if (!androidFolders.length) return true;
-    if (mode === "bot" && !botStatus?.chat) return true;
-    if (mode === "account" && !backupChatId) return true;
+    if (mode === "bot" && !botConnected) return true;
+    if (mode === "account" && !accountConnected) return true;
 
     setBusy(true);
     setError(null);
@@ -732,7 +902,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setResults([]);
     try {
       const sent = loadSent();
-      const entries: { folderId: string; file: AndroidFile; sig: string }[] = [];
+      const entries: { folderId: string; file: AndroidFile; sig: string; key: string }[] = [];
       let totalFound = 0;
       for (const folder of androidFolders) {
         let list: AndroidFile[] = [];
@@ -746,7 +916,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           if (!item || typeof item.docId !== "string") continue;
           totalFound += 1;
           const sig = `android:${folder.id}:${item.relPath || item.name}|${item.size}|${item.mtime}`;
-          if (!sent.has(sig)) entries.push({ folderId: folder.id, file: item, sig });
+          if (!sent.has(sig)) entries.push({ folderId: folder.id, file: item, sig, key: androidFolderKey(folder.id) });
         }
       }
       if (!totalFound) {
@@ -770,7 +940,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         let err = "";
         try {
           const file = await readAndroidFile(b, item.folderId, item.file);
-          const res = await uploadOne(file);
+          const res = await uploadOne(file, item.key);
           ok = res.ok;
           err = res.error;
         } catch (e) {
@@ -820,8 +990,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   async function runBackupAll(auto = false): Promise<boolean> {
     if (useAndroidFolders) return runAndroidBackup(auto);
     if (!folderHandles.length) return true;
-    if (mode === "bot" && !botStatus?.chat) return true;
-    if (mode === "account" && !backupChatId) return true;
+    if (mode === "bot" && !botConnected) return true;
+    if (mode === "account" && !accountConnected) return true;
 
     setBusy(true);
     setError(null);
@@ -862,11 +1032,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         );
       }
       const sent = loadSent();
-      const allEntries: FileEntry[] = [];
+      const allEntries: Array<FileEntry & { key: string }> = [];
       for (let i = 0; i < folderHandles.length; i += 1) {
         const handle = folderHandles[i];
         if ((effectivePerms[i] || "prompt") !== "granted") continue;
-        allEntries.push(...(await collectFiles(handle)));
+        const key = fsFolderKey(handle);
+        for (const entry of await collectFiles(handle)) allEntries.push({ ...entry, key });
       }
       const entries = allEntries.filter((e) => !sent.has(fileSignature(e.file)));
       if (!allEntries.length) {
@@ -886,7 +1057,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
         setProgress({ done: i, total: entries.length, current: entry.file.name });
-        const { ok, error: err } = await uploadOne(entry.file);
+        const { ok, error: err } = await uploadOne(entry.file, entry.key);
         if (ok) {
           sent.add(fileSignature(entry.file));
           saveSent(sent);
@@ -968,18 +1139,6 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     return failed === 0;
   }
 
-  const botConnected = !!botStatus?.connected;
-  const botChat = botStatus?.chat || savedBotChat;
-  const accountConnected = !!accountStatus?.connected;
-  const hasGrantedFolder = folderHandles.length > 0 && folderHandles.some((_, i) => permissions[i] === "granted");
-  const hasAnyFolder = useAndroidFolders ? androidFolders.length > 0 : folderHandles.length > 0;
-  const hasGrantedAny = useAndroidFolders ? androidFolders.length > 0 : hasGrantedFolder;
-
-  const autoReady =
-    mode === "bot"
-      ? botConnected && !!botChat
-      : accountConnected && !!backupChatId;
-
   useEffect(() => {
     if (!autoEnabled) {
       return;
@@ -1054,8 +1213,6 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     if (busy) return;
     if (useAndroidFolders ? !androidFolders.length : !folderHandles.length) return;
     if (!autoReady) return;
-    if (mode === "bot" && !botStatus?.chat) return;
-    if (mode === "account" && !backupChatId) return;
     autoStartRanRef.current = true;
     setAutoStartPending(false);
     try {
@@ -1096,6 +1253,45 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       <div className="center-screen">
         <Spinner />
       </div>
+    );
+  }
+
+  // Chat selector shown beside each folder.
+  function renderFolderChatPicker(key: string) {
+    const own = folderChats[key] || null;
+    const fallbackLabel = fallbackChat ? `Top chat (${fallbackChat.title})` : "Choose chat";
+    const options = mode === "bot" ? botChats : chats.map((c) => ({ id: c.id, title: c.title }));
+    if (own && !options.some((c) => c.id === own.id)) options.unshift(own);
+    return (
+      <select
+        className="input"
+        aria-label="Chat for this folder"
+        style={{ marginLeft: 8, maxWidth: 220 }}
+        value={own ? own.id : ""}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v === "__new__") {
+            const raw = window.prompt("Chat ID of the group or channel (for example -1001234567890):");
+            if (raw) void addBotChatForFolder(key, raw);
+            return;
+          }
+          if (!v) {
+            setFolderChat(key, null);
+            return;
+          }
+          const c = options.find((x) => x.id === v);
+          setFolderChat(key, { id: v, title: c?.title || v });
+        }}
+        disabled={busy || (mode === "bot" ? !botConnected : !accountConnected)}
+      >
+        <option value="">{fallbackLabel}</option>
+        {options.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.title}
+          </option>
+        ))}
+        {mode === "bot" ? <option value="__new__">+ Add chat ID…</option> : null}
+      </select>
     );
   }
 
@@ -1193,7 +1389,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                         {a.id === activeAccountId ? (
                           <span style={{ color: "green" }}>active</span>
                         ) : (
-                          <button type="button" className="btn btn-secondary" onClick={() => { setActiveAccountId(a.id); try { localStorage.setItem("backup_account_id", a.id); } catch {} setBackupChatId(null); setBackupChatTitle(null); localStorage.removeItem("backup_chat_id"); localStorage.removeItem("backup_chat_title"); setMessage("Account switched. Select a backup chat."); }}>
+                          <button type="button" className="btn btn-secondary" onClick={() => { setActiveAccountId(a.id); try { localStorage.setItem("backup_account_id", a.id); } catch {} setBackupChatId(null); setBackupChatTitle(null); localStorage.removeItem("backup_chat_id"); localStorage.removeItem("backup_chat_title"); saveFolderChats({}); setFolderChats({}); setMessage("Account switched. Select a backup chat."); }}>
                             Use this account
                           </button>
                         )}
@@ -1287,6 +1483,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             Choose one or more folders. Every file in them (and in subfolders) will be sent.
             {mode === "bot" ? " Each file must be 50 MB or smaller." : " Large files up to about 2 GB are supported."}
           </p>
+          <p>
+            Each folder has its own chat selector. A folder sends its files to the chat you pick beside it. A folder without its own chat sends to the top backup chat.
+          </p>
 
           {useAndroidFolders ? (
             <>
@@ -1299,6 +1498,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   {androidFolders.map((f) => (
                     <li key={f.id} style={{ marginBottom: 6 }}>
                       <strong>{f.name}</strong>
+                      {renderFolderChatPicker(androidFolderKey(f.id))}
                       <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => removeAndroidFolder(f.id)} disabled={busy}>
                         Remove
                       </button>
@@ -1317,7 +1517,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   disabled={
                     busy ||
                     !androidFolders.length ||
-                    (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                    missingFolderChat ||
+                    (mode === "bot" ? !botConnected : !accountConnected)
                   }
                 >
                   {busy ? <Spinner small /> : null} Back up now
@@ -1341,6 +1542,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   {folderHandles.map((h, i) => (
                     <li key={i} style={{ marginBottom: 6 }}>
                       <strong>{h.name}</strong> — permission: {permissions[i] || "checking"}
+                      {renderFolderChatPicker(fsFolderKey(h))}
                       {permissions[i] !== "granted" ? (
                         <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => void grantFolderPermission(i)} disabled={busy}>
                           Grant access
@@ -1365,7 +1567,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                     busy ||
                     !folderHandles.length ||
                     !hasGrantedFolder ||
-                    (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                    missingFolderChat ||
+                    (mode === "bot" ? !botConnected : !accountConnected)
                   }
                 >
                   {busy ? <Spinner small /> : null} Back up now
@@ -1410,27 +1613,37 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             </>
           )}
 
-          {!busy && (
-            mode === "bot"
-              ? (!botConnected || !botChat || !hasAnyFolder || !hasGrantedAny)
-              : (!accountConnected || !backupChatId || !hasAnyFolder || !hasGrantedAny)
-          ) ? (
+          {!busy &&
+          (() => {
+            const topMissing = mode === "bot" ? !botChat : !backupChatId;
+            const chatMissing = foldersUseChats ? missingFolderChat || (!hasAnyFolder && topMissing) : topMissing;
+            return mode === "bot"
+              ? !botConnected || chatMissing || !hasAnyFolder || !hasGrantedAny
+              : !accountConnected || chatMissing || !hasAnyFolder || !hasGrantedAny;
+          })() ? (
             <p style={{ marginTop: 8, fontSize: 12, color: "#b91c1c" }}>
-              {mode === "bot"
-                ? !botConnected
-                  ? "Connect the bot first."
-                  : !botChat
-                    ? "Save a backup chat first."
-                    : !hasAnyFolder
-                      ? "Add at least one folder to enable backup."
-                      : "Grant access to at least one folder to enable backup."
-                : !accountConnected
-                  ? "Connect your Telegram account on the Gallery page first."
-                  : !backupChatId
-                    ? "Select a backup chat above to enable backup."
-                    : !hasAnyFolder
-                      ? "Add at least one folder to enable backup."
-                      : "Grant access to at least one folder to enable backup."}
+              {(() => {
+                const topMissing = mode === "bot" ? !botChat : !backupChatId;
+                const chatMissing = foldersUseChats ? missingFolderChat || (!hasAnyFolder && topMissing) : topMissing;
+                if (mode === "bot") {
+                  if (!botConnected) return "Connect the bot first.";
+                  if (chatMissing) {
+                    return missingFolderChat
+                      ? "Choose a chat for each folder, or save a top backup chat first."
+                      : "Save a backup chat first.";
+                  }
+                  if (!hasAnyFolder) return "Add at least one folder to enable backup.";
+                  return "Grant access to at least one folder to enable backup.";
+                }
+                if (!accountConnected) return "Connect your Telegram account on the Gallery page first.";
+                if (chatMissing) {
+                  return missingFolderChat
+                    ? "Choose a chat for each folder, or select a top backup chat first."
+                    : "Select a backup chat above to enable backup.";
+                }
+                if (!hasAnyFolder) return "Add at least one folder to enable backup.";
+                return "Grant access to at least one folder to enable backup.";
+              })()}
             </p>
           ) : null}
 
@@ -1516,7 +1729,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             disabled={
               busy ||
               (useAndroidFolders || supportsFsAccess
-                ? !hasAnyFolder || !hasGrantedAny || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId)
+                ? !hasAnyFolder || !hasGrantedAny || missingFolderChat || (mode === "bot" ? !botConnected : !accountConnected)
                 : pickedFiles.length === 0 || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId))}
           >
             {busy ? <Spinner small /> : null} Trigger backup now

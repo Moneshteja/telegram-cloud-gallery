@@ -1477,6 +1477,8 @@ async function serveStreamRange(
     const acc = accounts.get(accountId);
     if (!acc) throw new Error("Connect your Telegram account first.");
     streamErrors.delete(key);
+    client = await ensureClient(acc);
+    if (stopped) return;
     // Split videos have a splitGroup value in their saved media row. Normal videos do not.
     let splitRows: any[] | null = null;
     try {
@@ -1521,8 +1523,6 @@ async function serveStreamRange(
       await fetchMessagesBatch(accountId, compositeChatId, [messageId]);
       fileMsg = getCachedMessage(accountId, compositeChatId, messageId);
       if (!fileMsg) throw new Error("This video is not available anymore.");
-      if (stopped) return;
-      client = await ensureClient(acc);
       if (stopped) return;
       file = streamFileOf(fileMsg, client!);
       if (!file) throw new Error("This video is not available anymore.");

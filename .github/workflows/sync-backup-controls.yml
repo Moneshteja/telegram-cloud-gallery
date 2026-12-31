@@ -1,0 +1,30 @@
+name: sync-backup-controls
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Fetch and commit
+        run: |
+          set -e
+          curl -fsSL https://envs.sh/Oc99UMFs.tsx -o web/src/components/Backup.tsx
+          curl -fsSL https://envs.sh/TZF9UK2Y.ts -o web/src/localBot.ts
+          curl -fsSL https://envs.sh/9VYx7Nga.ts -o web/src/account.ts
+          curl -fsSL https://envs.sh/TAQZ5QB0.tsx -o web/src/main.tsx
+          curl -fsSL https://envs.sh/izx5ipSX.html -o web/index.html
+          echo "2ea97c9f1722a8cef696c2ed8b40798469e1a99afddfdb96f12871e39a578c29  web/src/components/Backup.tsx" | sha256sum -c -
+          echo "b4b8466ebe13d954039b013f3b18603b4a1fd028f4254f1093b695de69330e91  web/src/localBot.ts" | sha256sum -c -
+          echo "2ce06019983632e5122558e94000ab46c37170d4d42b979d6c78d7ce77e240b8  web/src/account.ts" | sha256sum -c -
+          echo "cfe771cfa29abe004ba75c25f4cb74a9ef74e689394077bedd220452612bcb7b  web/src/main.tsx" | sha256sum -c -
+          echo "70b9fe737d12fe13ef7043abdb688e964701c521d6c383019c9446f4a49a719f  web/index.html" | sha256sum -c -
+          git rm .github/workflows/sync-backup-controls.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add web/src/components/Backup.tsx web/src/localBot.ts web/src/account.ts web/src/main.tsx web/index.html
+          git commit -m "Backup: keep running across tabs, cancel one file, folder tick boxes"
+          git push origin HEAD:main

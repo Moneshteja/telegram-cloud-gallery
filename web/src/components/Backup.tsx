@@ -26,6 +26,11 @@ function deleteAfterBackup(): boolean {
   }
 }
 
+function mbText(bytes: number): string {
+  const v = Math.max(0, Number(bytes) || 0) / (1024 * 1024);
+  return v >= 100 ? String(Math.round(v)) : v.toFixed(1);
+}
+
 type AndroidFolder = { id: string; name: string };
 type AndroidFile = { docId: string; name: string; relPath: string; size: number; mtime: number; mime: string };
 
@@ -264,6 +269,15 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [androidFolders, setAndroidFolders] = useState<AndroidFolder[]>([]);
 
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
+  // Progress of the one file that is being sent now: bytes sent and total bytes.
+  const [fileProgress, setFileProgress] = useState<{ name: string; loaded: number; total: number } | null>(null);
+  const progressEmitRef = useRef(0);
+  function emitFileProgress(name: string, loaded: number, total: number, force = false): void {
+    const now = Date.now();
+    if (!force && now - progressEmitRef.current < 120) return;
+    progressEmitRef.current = now;
+    setFileProgress({ name, loaded, total });
+  }
   const [results, setResults] = useState<UploadResult[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -864,21 +878,22 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   }
 
   // Upload. folderKey picks the chat of that folder. No key uses the top chat.
-  async function uploadOne(file: File, folderKey?: string): Promise<{ ok: boolean; error: string }> {
+  // onProgress gets (bytes sent, total bytes) of this file, over all its parts.
+  async function uploadOne(file: File, folderKey?: string, onProgress?: (loaded: number, total: number) => void): Promise<{ ok: boolean; error: string }> {
     const target = folderKey !== undefined ? chatForFolder(folderKey) : fallbackChat;
     if (!target) return { ok: false, error: "Choose a backup chat first." };
     if (mode === "bot") {
       const saved = localBot.loadBackupBot();
       if (!saved) return { ok: false, error: "Connect a bot first." };
       try {
-        return await localBot.sendBackupFile(saved.token, target.id, file, file.name);
+        return await localBot.sendBackupFile(saved.token, target.id, file, file.name, onProgress);
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : "Upload failed." };
       }
     }
     // account mode
     try {
-      await sendBackupFile(target.id, file, activeAccountId);
+      await sendBackupFile(target.id, file, activeAccountId, onProgress);
       return { ok: true, error: "" };
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Upload failed.";
@@ -940,9 +955,11 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         let err = "";
         try {
           const file = await readAndroidFile(b, item.folderId, item.file);
-          const res = await uploadOne(file, item.key);
+          emitFileProgress(item.file.name, 0, file.size, true);
+          const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total));
           ok = res.ok;
           err = res.error;
+          if (ok) emitFileProgress(item.file.name, file.size, file.size, true);
         } catch (e) {
           ok = false;
           err = e instanceof Error ? e.message : "Could not read the file.";
@@ -962,6 +979,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
 
       setProgress({ done: entries.length, total: entries.length, current: "" });
+      setFileProgress(null);
       setResults(out);
       const failed = out.filter((r) => !r.ok).length;
       const _b = (typeof window !== "undefined" ? (window as any).AndroidGallery : null);
@@ -983,6 +1001,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setError(e instanceof Error ? e.message : "Backup failed.");
       return false;
     } finally {
+      setFileProgress(null);
       setBusy(false);
     }
   }
@@ -1057,7 +1076,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
         setProgress({ done: i, total: entries.length, current: entry.file.name });
-        const { ok, error: err } = await uploadOne(entry.file, entry.key);
+        emitFileProgress(entry.file.name, 0, entry.file.size, true);
+        const { ok, error: err } = await uploadOne(entry.file, entry.key, (loaded, total) => emitFileProgress(entry.file.name, loaded, total));
+        if (ok) emitFileProgress(entry.file.name, entry.file.size, entry.file.size, true);
         if (ok) {
           sent.add(fileSignature(entry.file));
           saveSent(sent);
@@ -1073,6 +1094,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
 
       setProgress({ done: entries.length, total: entries.length, current: "" });
+      setFileProgress(null);
       setResults(out);
       const failed = out.filter((r) => !r.ok).length;
       const _b = (typeof window !== "undefined" ? (window as any).AndroidGallery : null);
@@ -1094,6 +1116,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setError(e instanceof Error ? e.message : "Backup failed.");
       return false;
     } finally {
+      setFileProgress(null);
       setBusy(false);
     }
   }
@@ -1120,7 +1143,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     for (let i = 0; i < toSend.length; i += 1) {
       const file = toSend[i];
       setProgress({ done: i, total: toSend.length, current: file.name });
-      const { ok, error: err } = await uploadOne(file);
+      emitFileProgress(file.name, 0, file.size, true);
+      const { ok, error: err } = await uploadOne(file, undefined, (loaded, total) => emitFileProgress(file.name, loaded, total));
+      if (ok) emitFileProgress(file.name, file.size, file.size, true);
       if (ok) {
         sent.add(fileSignature(file));
         saveSent(sent);
@@ -1128,6 +1153,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       out.push({ name: file.name, ok, error: ok ? "" : err });
     }
     setProgress({ done: toSend.length, total: toSend.length, current: "" });
+    setFileProgress(null);
     setResults(out);
     const failed = out.filter((r) => !r.ok).length;
     setMessage(
@@ -1325,10 +1351,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         <section className="card" style={{ margin: 16, padding: 16 }}>
           <h3>Backup mode</h3>
           <label style={{ display: "block", marginBottom: 4 }}>
-            <input type="radio" name="backup-mode" checked={mode === "bot"} onChange={() => setMode("bot")} /> Bot (each file up to 50 MB; bot must be admin in the chat)
+            <input type="radio" name="backup-mode" checked={mode === "bot"} onChange={() => setMode("bot")} /> Bot (files larger than 19 MB are split into parts; the bot must be an admin in the chat)
           </label>
           <label style={{ display: "block" }}>
-            <input type="radio" name="backup-mode" checked={mode === "account"} onChange={() => setMode("account")} /> Account (files up to about 2 GB; your account must be able to post in the chat)
+            <input type="radio" name="backup-mode" checked={mode === "account"} onChange={() => setMode("account")} /> Account (files larger than 2 GB are split into parts; your account must be able to post in the chat)
           </label>
         </section>
 
@@ -1481,7 +1507,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           <h3>Folders to back up</h3>
           <p>
             Choose one or more folders. Every file in them (and in subfolders) will be sent.
-            {mode === "bot" ? " Each file must be 50 MB or smaller." : " Large files up to about 2 GB are supported."}
+            {" Files larger than the limit are split into parts and sent to Telegram. The gallery joins the parts and plays or downloads them as one file."}
           </p>
           <p>
             Each folder has its own chat selector. A folder sends its files to the chat you pick beside it. A folder without its own chat sends to the top backup chat.
@@ -1649,8 +1675,36 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
           {progress ? (
             <p style={{ marginTop: 8 }}>
-              {progress.done}/{progress.total} {progress.current ? `· ${progress.current}` : ""}
+              File {Math.min(progress.total, progress.done + (fileProgress ? 1 : 0))} of {progress.total}
             </p>
+          ) : null}
+
+          {fileProgress ? (
+            (() => {
+              const total = Math.max(1, fileProgress.total);
+              const loaded = Math.max(0, Math.min(fileProgress.loaded, total));
+              const pct = Math.round((loaded / total) * 100);
+              return (
+                <div style={{ marginTop: 6 }} aria-live="polite">
+                  <div style={{ fontSize: 13, wordBreak: "break-all" }}>
+                    <strong>{fileProgress.name}</strong>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-label="File upload progress"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={pct}
+                    style={{ height: 10, background: "#e5e7eb", borderRadius: 5, overflow: "hidden", marginTop: 4 }}
+                  >
+                    <div style={{ height: "100%", width: `${pct}%`, background: "#2563eb", transition: "width 0.2s linear" }} />
+                  </div>
+                  <div style={{ fontSize: 12, marginTop: 3 }}>
+                    {mbText(loaded)} MB / {mbText(total)} MB ({pct}%)
+                  </div>
+                </div>
+              );
+            })()
           ) : null}
 
           {results.length ? (

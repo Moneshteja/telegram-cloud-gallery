@@ -1,10 +1,14 @@
-import { TelegramClient, Api } from "teleproto";
+import { TelegramClient, Api, helpers, utils } from "teleproto";
 import { StringSession } from "teleproto/sessions";
+import { FileUploader } from "teleproto/client/files/FileUploader";
+import { rememberUpload } from "teleproto/client/files/uploadRegistry";
+import { Buffer } from "teleproto/platform/index";
 import { getAuthToken, loadTgAccounts, saveTgAccounts, type TgAccountPayload } from "./api";
 import { AppError } from "./errors";
 import * as localBot from "./localBot";
 import type { Backend, ChatInfo, IndexStatus, MediaItem, StatusResponse, UserInfo, YearCount } from "./types";
 import { MEDIA_PAGE_SIZE } from "./types";
+import { ACCOUNT_PART_SIZE, guessMimeFromName, kindForSplitName, makeSplitCaption, newSplitGroup, parseSplitCaption, partFileName, type SplitMarker } from "./split";
 
 const API_ID = 1025907;
 const API_HASH = "452b0359b988148995f22ff0f4229750";
@@ -736,6 +740,8 @@ let syncTask: Promise<{ scanned: number; added: number }> | null = null;
 
 async function saveMedia(accountId: string, chatId: string, item: MediaItem, chatRow?: any): Promise<void> {
   const row = chatRow || (await getChatRow(accountId, chatId));
+  const marker = parseSplitCaption(item.caption);
+  const extra = marker ? splitRowOverrides(marker, item.size) : {};
   await put("media", {
     key: `${accountId}:${chatId}:${item.messageId}`,
     accountId,
@@ -755,7 +761,40 @@ async function saveMedia(accountId: string, chatId: string, item: MediaItem, cha
     groupedId: item.groupedId,
     mime: item.mime,
     fileName: item.fileName,
+    ...extra,
   });
+}
+
+// One part of a split file. Index 0 is the visible item. Other parts are linked by splitGroup.
+function splitRowOverrides(marker: SplitMarker, partBytes: number | null): Record<string, any> {
+  const mime = marker.mime || guessMimeFromName(marker.name);
+  const kind = kindForSplitName(marker.name, mime);
+  const first = marker.index === 0;
+  return {
+    kind,
+    mime,
+    fileName: marker.name,
+    caption: null,
+    duration: null,
+    width: null,
+    height: null,
+    size: first ? marker.totalSize : (partBytes ?? null),
+    splitGroup: marker.group,
+    splitIndex: marker.index,
+    splitCount: marker.count,
+    splitTotal: marker.totalSize,
+    splitPartSize: marker.partSize,
+    splitName: marker.name,
+    splitMime: mime,
+    splitBytes: partBytes ?? null,
+  };
+}
+
+async function splitPartRows(accountId: string, chatId: string, group: string): Promise<any[]> {
+  const rows = await getAll<any>("media");
+  return rows
+    .filter((r) => r.accountId === accountId && r.chatId === chatId && r.splitGroup === group)
+    .sort((a, b) => Number(a.splitIndex || 0) - Number(b.splitIndex || 0));
 }
 
 async function saveSyncState(state: SyncState): Promise<void> {
@@ -972,6 +1011,7 @@ async function runSync(mode: "sync" | "full"): Promise<{ scanned: number; added:
                 updatedAt: existingChat?.updatedAt || Date.now(),
               });
             }
+            const botMarker = parseSplitCaption(it.caption);
             await put("media", {
               key: `${pseudoAccountId}:${rawChatId}:${it.messageId}`,
               accountId: pseudoAccountId,
@@ -993,6 +1033,7 @@ async function runSync(mode: "sync" | "full"): Promise<{ scanned: number; added:
               fileName: it.fileName,
               fileId: it.fileId,
               thumbFileId: it.thumbFileId,
+              ...(botMarker ? splitRowOverrides(botMarker, it.size) : {}),
             });
           }
           if (items.length) {
@@ -1089,7 +1130,7 @@ function stopStreamPing(): void {
   }
 }
 
-type StreamFile = { location: any; dcId: number };
+type StreamFile = { location: any; dcId: number; size: number };
 function streamFileOf(msg: any, client: TelegramClient): StreamFile | null {
   const doc = msg?.media?.document || msg?.document;
   if (!doc || !doc.id) return null;
@@ -1102,6 +1143,7 @@ function streamFileOf(msg: any, client: TelegramClient): StreamFile | null {
       thumbSize: "",
     }),
     dcId: dc > 0 ? dc : client.session.dcId,
+    size: Number(doc.size) || 0,
   };
 }
 
@@ -1127,8 +1169,10 @@ async function serveStreamRange(
   let client: TelegramClient | null = null;
   let fileMsg: any = null;
   let file: StreamFile | null = null;
+  // A split video has several documents. The stream reads them one after the other as one file.
+  let fileParts: { id: number; file: StreamFile | null; size: number }[] = [];
   let lastAbort: AbortController | null = null;
-  let currentPart: { index: number; bytes: Uint8Array } | null = null;
+  let currentPart: { key: string; bytes: Uint8Array } | null = null;
 
   startStreamPing();
 
@@ -1207,33 +1251,61 @@ async function serveStreamRange(
     stop({ type: "error", message });
   }
 
-  async function reloadMessage(): Promise<void> {
+  async function reloadPart(index: number): Promise<void> {
     if (!client) return;
     const acc = accounts.get(accountId);
-    if (!acc) return;
+    const part = fileParts[index];
+    if (!acc || !part) return;
     try {
       const entity = await resolveEntity(acc, rawChatIdOf(compositeChatId));
-      const msgs = await client.getMessages(entity, { ids: [messageId] });
+      const msgs = await client.getMessages(entity, { ids: [part.id] });
       const msg = Array.isArray(msgs) ? msgs[0] : msgs;
       if (!msg) return;
-      messageCache.set(msgKey(accountId, compositeChatId, messageId), msg);
-      fileMsg = msg;
+      messageCache.set(msgKey(accountId, compositeChatId, part.id), msg);
+      if (index === 0) fileMsg = msg;
       const next = streamFileOf(msg, client);
-      if (next) file = next;
+      if (next) {
+        fileParts[index].file = next;
+        if (fileParts[index].size <= 0) fileParts[index].size = next.size;
+        if (index === 0) file = next;
+      }
     } catch {
       /* keep the old location */
     }
   }
 
-  async function fetchPart(partIndex: number): Promise<Uint8Array> {
-    const cacheKey = streamPartKey(accountId, compositeChatId, messageId, partIndex);
+  // Map a byte position in the whole file to a part of the file (split files only have one part).
+  function locateChunk(pos: number): { seg: number; localChunk: number; cacheKey: string; offsetInChunk: number } | null {
+    let acc = 0;
+    for (let i = 0; i < fileParts.length; i += 1) {
+      const size = fileParts[i].size || 0;
+      if (size <= 0) continue;
+      if (pos < acc + size) {
+        const off = pos - acc;
+        const localChunk = Math.floor(off / STREAM_PART_SIZE);
+        return {
+          seg: i,
+          localChunk,
+          cacheKey: `${accountId}:${compositeChatId}:${messageId}:seg${i}:${localChunk}`,
+          offsetInChunk: off - localChunk * STREAM_PART_SIZE,
+        };
+      }
+      acc += size;
+    }
+    return null;
+  }
+
+  async function fetchPart(info: { seg: number; localChunk: number; cacheKey: string }): Promise<Uint8Array> {
+    const cacheKey = info.cacheKey;
     const cached = getCachedPart(cacheKey);
     if (cached) return cached;
-    if (!client || !file) throw new Error("This video is not available anymore.");
-    const origin = partIndex * STREAM_PART_SIZE;
+    if (!client) throw new Error("This video is not available anymore.");
+    const origin = info.localChunk * STREAM_PART_SIZE;
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= STREAM_MAX_ATTEMPTS; attempt++) {
       if (stopped) throw new Error("The video stream was closed.");
+      const partFile = fileParts[info.seg]?.file;
+      if (!partFile) throw new Error("This video is not available anymore.");
       const abort = new AbortController();
       lastAbort = abort;
       const timer = window.setTimeout(() => {
@@ -1244,8 +1316,8 @@ async function serveStreamRange(
         }
       }, STREAM_REQUEST_TIMEOUT_MS);
       try {
-        const dcId = file.dcId;
-        const location = file.location;
+        const dcId = partFile.dcId;
+        const location = partFile.location;
         const files = (client as any)._files;
         const res = await files.run(
           "download",
@@ -1270,14 +1342,14 @@ async function serveStreamRange(
         const errorMessage = String((e as any)?.errorMessage || (e instanceof Error ? e.message : e) || "");
         const newDc = Number((e as any)?.newDc || 0);
         if (newDc > 0 || /^FILE_MIGRATE/i.test(errorMessage)) {
-          if (newDc > 0 && file) file = { ...file, dcId: newDc };
+          if (newDc > 0 && fileParts[info.seg]?.file) fileParts[info.seg].file = { ...fileParts[info.seg].file!, dcId: newDc };
           continue;
         }
         if (/FILE_REFERENCE|FILE_TOKEN/i.test(errorMessage)) {
-          await reloadMessage();
+          await reloadPart(info.seg);
           continue;
         }
-        console.warn("CG stream: part failed", { partIndex, attempt, error: errorMessage });
+        console.warn("CG stream: part failed", { seg: info.seg, localChunk: info.localChunk, attempt, error: errorMessage });
         if (attempt < STREAM_MAX_ATTEMPTS) {
           await new Promise((resolve) => window.setTimeout(resolve, STREAM_RETRY_PAUSE_MS * attempt));
         }
@@ -1298,13 +1370,17 @@ async function serveStreamRange(
           scheduleGate();
           return;
         }
-        const partIndex = Math.floor(pos / STREAM_PART_SIZE);
-        if (!currentPart || currentPart.index !== partIndex) {
-          const part = await fetchPart(partIndex);
-          if (stopped) return;
-          currentPart = { index: partIndex, bytes: part };
+        const info = locateChunk(pos);
+        if (!info) {
+          finish();
+          return;
         }
-        const offsetInPart = pos - partIndex * STREAM_PART_SIZE;
+        if (!currentPart || currentPart.key !== info.cacheKey) {
+          const part = await fetchPart(info);
+          if (stopped) return;
+          currentPart = { key: info.cacheKey, bytes: part };
+        }
+        const offsetInPart = info.offsetInChunk;
         if (offsetInPart >= currentPart.bytes.length) {
           finish();
           return;
@@ -1358,15 +1434,41 @@ async function serveStreamRange(
     const acc = accounts.get(accountId);
     if (!acc) throw new Error("Connect your Telegram account first.");
     streamErrors.delete(key);
-    await fetchMessagesBatch(accountId, compositeChatId, [messageId]);
-    fileMsg = getCachedMessage(accountId, compositeChatId, messageId);
-    if (!fileMsg) throw new Error("This video is not available anymore.");
-    if (stopped) return;
     client = await ensureClient(acc);
     if (stopped) return;
-    file = streamFileOf(fileMsg, client);
-    if (!file) throw new Error("This video is not available anymore.");
-    console.info("CG stream: range start", { start, end, totalSize, bps: Math.round(bps), chunkSize });
+    let partIds: number[] = [messageId];
+    try {
+      const row = await getByKey<any>("media", key);
+      if (row?.splitGroup) {
+        const siblings = await splitPartRows(accountId, compositeChatId, String(row.splitGroup));
+        if (siblings.length > 1) partIds = siblings.map((r) => Number(r.messageId));
+      }
+    } catch {
+      /* use the single item */
+    }
+    await fetchMessagesBatch(accountId, compositeChatId, partIds);
+    fileMsg = getCachedMessage(accountId, compositeChatId, partIds[0]);
+    if (!fileMsg) throw new Error("This video is not available anymore.");
+    if (stopped) return;
+    fileParts = [];
+    for (const id of partIds) {
+      const msg = getCachedMessage(accountId, compositeChatId, id);
+      const sf = msg ? streamFileOf(msg, client) : null;
+      if (sf) fileParts.push({ id, file: sf, size: sf.size });
+    }
+    if (!fileParts.length) throw new Error("This video is not available anymore.");
+    if (fileParts.length === 1) {
+      if (fileParts[0].size <= 0 && totalSize > 0) fileParts[0].size = totalSize;
+    } else {
+      // Keep the join exact: the parts must add up to the size the player asked for.
+      let remaining = totalSize;
+      for (const p of fileParts) {
+        if (remaining > 0 && p.size > remaining) p.size = remaining;
+        remaining -= p.size;
+      }
+    }
+    file = fileParts[0].file;
+    console.info("CG stream: range start", { start, end, totalSize, parts: fileParts.length, bps: Math.round(bps), chunkSize });
     await pump();
   } catch (e) {
     fail(e);
@@ -1440,7 +1542,8 @@ const accountBackend: Backend & {
     const chatRow = primaryChatId ? await getChatRow(primary.id, primaryChatId) : null;
     const accountChat = primaryChatId ? { id: primaryChatId, title: chatRow?.title || "Telegram chat" } : null;
 
-    const allMedia = await getAll<any>("media");
+    // Parts of a split file with index > 0 are hidden. Index 0 is the one visible item.
+    const allMedia = (await getAll<any>("media")).filter((r) => !(Number(r.splitIndex) > 0));
     const isBotRow = (r: any) => String(r.accountId || "").startsWith("bot:");
     const accountRows = allMedia.filter((r) => !isBotRow(r));
     const activeBotPrefix = activeBot ? `bot:${activeBot.id}` : null;
@@ -1594,7 +1697,7 @@ const accountBackend: Backend & {
   },
 
   async getTimeline(): Promise<YearCount[]> {
-    const rows = await getAll<any>("media");
+    const rows = (await getAll<any>("media")).filter((r) => !(Number(r.splitIndex) > 0));
     const counts = new Map<string, number>();
     for (const r of rows) {
       const y = String(new Date(Number(r.date) * 1000).getFullYear());
@@ -1614,7 +1717,7 @@ const accountBackend: Backend & {
     const q = (params.get("q") || "").trim().toLowerCase();
     const cursor = Math.max(0, Math.floor(Number(params.get("cursor") || "0") || 0));
 
-    let rows = await getAll<any>("media");
+    let rows = (await getAll<any>("media")).filter((r) => !(Number(r.splitIndex) > 0));
     if (allowedAccounts) rows = rows.filter((r) => allowedAccounts.has(r.accountId));
     if (chatFilter && chatFilter !== "all") rows = rows.filter((r) => r.chatId === chatFilter);
     const knownKinds = ["photo", "video", "audio", "document", "apk", "other"];
@@ -1627,7 +1730,7 @@ const accountBackend: Backend & {
       const to = Number(toRaw);
       if (Number.isFinite(to)) rows = rows.filter((r) => Number(r.date) <= Math.floor(to));
     }
-    if (q) rows = rows.filter((r) => String(r.caption || "").toLowerCase().includes(q));
+    if (q) rows = rows.filter((r) => String(r.caption || "").toLowerCase().includes(q) || String(r.fileName || "").toLowerCase().includes(q));
 
     rows.sort((a, b) => Number(b.date) - Number(a.date) || Number(b.messageId) - Number(a.messageId));
     const total = rows.length;
@@ -1760,15 +1863,32 @@ const accountBackend: Backend & {
       const pendingFile = fileInflight.get(botKey);
       if (pendingFile) { const r = await pendingFile; return r.url; }
       const botFileTask = (async () => {
-        if (!botRow.fileId) throw new AppError("NO_FILE", "This item cannot be downloaded.", 404);
-        const size = Number(botRow.size || 0) || null;
-        onProgress?.(0, size);
-        const blob = await localBot.downloadFileById(String(accountId).slice(4), String(botRow.fileId), size);
-        onProgress?.(blob.size, blob.size);
-        const mime = String(botRow.mime || item.mime || (botRow.kind === "photo" ? "image/jpeg" : "video/mp4"));
+        const mime = String(botRow.mime || item.mime || (botRow.kind === "photo" ? "image/jpeg" : botRow.kind === "video" ? "video/mp4" : "application/octet-stream"));
+        const total = Number(botRow.size || 0) || null;
+        onProgress?.(0, total);
+        let blob: Blob;
+        if (botRow.splitGroup) {
+          // Join the parts of a split file into one Blob, in part order.
+          const rows = await splitPartRows(String(accountId), String(botRow.chatId), String(botRow.splitGroup));
+          const pieces: BlobPart[] = [];
+          let loaded = 0;
+          for (const r of rows) {
+            if (!r.fileId) throw new AppError("NO_FILE", "This item cannot be downloaded.", 404);
+            const piece = await localBot.downloadFileById(String(accountId).slice(4), String(r.fileId), Number(r.splitBytes || r.size || 0) || null);
+            pieces.push(piece);
+            loaded += piece.size;
+            onProgress?.(loaded, total || loaded);
+          }
+          if (!pieces.length) throw new AppError("EMPTY_FILE", "Telegram returned an empty file.", 502);
+          blob = new Blob(pieces, { type: mime });
+        } else {
+          if (!botRow.fileId) throw new AppError("NO_FILE", "This item cannot be downloaded.", 404);
+          blob = await localBot.downloadFileById(String(accountId).slice(4), String(botRow.fileId), total);
+          onProgress?.(blob.size, blob.size);
+        }
         const typed = blob.type ? blob : new Blob([blob], { type: mime });
         const url = URL.createObjectURL(typed);
-        const result = { url, blob: typed, name: `${botRow.kind}-${botRow.messageId}${extFor({ ...item, ...botRow } as MediaItem)}`, mime, accountId };
+        const result = { url, blob: typed, name: String(botRow.splitName || `${botRow.kind}-${botRow.messageId}${extFor({ ...item, ...botRow } as MediaItem)}`), mime, accountId };
         fileUrls.set(botKey, result);
         return result;
       })();
@@ -1829,16 +1949,18 @@ const accountBackend: Backend & {
     const running = fileInflight.get(key);
     if (running) { const r = await running; return r.url; }
     const task = (async () => {
-      await fetchMessagesBatch(accountId, compositeChatId, [item.messageId]);
-      const msg = getCachedMessage(accountId, compositeChatId, item.messageId);
-      if (!msg) throw new AppError("NOT_FOUND", "This item is not available anymore.", 404);
+      const partRows = row.splitGroup ? await splitPartRows(accountId, compositeChatId, String(row.splitGroup)) : [row];
+      const partIds = partRows.map((r) => Number(r.messageId));
+      await fetchMessagesBatch(accountId, compositeChatId, partIds);
+      const msgs = partIds.map((id) => getCachedMessage(accountId, compositeChatId, id)).filter(Boolean);
+      if (!msgs.length) throw new AppError("NOT_FOUND", "This item is not available anymore.", 404);
       const c = await ensureClient(acc);
-      const mime = item.mime || (item.kind === "photo" ? "image/jpeg" : "video/mp4");
+      const mime = item.mime || row.mime || (item.kind === "photo" ? "image/jpeg" : item.kind === "video" ? "video/mp4" : "application/octet-stream");
+      const total = Number(row.size || item.size || 0) || null;
       let blob: Blob;
-      if (item.kind === "video") {
+      if (item.kind === "video" || msgs.length > 1) {
         const parts: BlobPart[] = [];
         let loaded = 0;
-        const total = Number(row.size || item.size || 0) || null;
         onProgress?.(0, total);
         const writer = {
           write(data: any) {
@@ -1850,16 +1972,17 @@ const accountBackend: Backend & {
           close() {},
           abort() {},
         };
-        await c.downloadMedia(msg, { outputFile: writer as any });
+        // Split files are downloaded part by part and joined into one Blob.
+        for (const msg of msgs) await c.downloadMedia(msg, { outputFile: writer as any });
         if (!loaded) throw new AppError("EMPTY_FILE", "Telegram returned an empty file.", 502);
         blob = new Blob(parts, { type: mime });
       } else {
-        const buf = await c.downloadMedia(msg);
+        const buf = await c.downloadMedia(msgs[0]);
         if (!buf || (buf as any).length === 0) throw new AppError("EMPTY_FILE", "Telegram returned an empty file.", 502);
         blob = new Blob([buf as any], { type: mime });
       }
       const url = URL.createObjectURL(blob);
-      const result = { url, blob, name: `${item.kind}-${item.messageId}${extFor(item)}`, mime, accountId };
+      const result = { url, blob, name: String(row.splitName || `${item.kind}-${item.messageId}${extFor(item)}`), mime, accountId };
       fileUrls.set(key, result);
       return result;
     })();
@@ -1887,15 +2010,17 @@ const accountBackend: Backend & {
     const row = item.chatId ? all.find((r) => r.accountId === accountId && r.chatId === item.chatId && Number(r.messageId) === item.messageId) : all.find((r) => r.accountId === accountId && Number(r.messageId) === item.messageId);
     if (!row) throw new AppError("NOT_FOUND", "This item is not available anymore.", 404);
     const compositeChatId = (item.chatId || row.chatId) as string;
-    await fetchMessagesBatch(accountId, compositeChatId, [item.messageId]);
-    const msg = getCachedMessage(accountId, compositeChatId, item.messageId);
-    if (!msg) throw new AppError("NOT_FOUND", "This item is not available anymore.", 404);
+    const partRows = row.splitGroup ? await splitPartRows(accountId, compositeChatId, String(row.splitGroup)) : [row];
+    const partIds = partRows.map((r) => Number(r.messageId));
+    await fetchMessagesBatch(accountId, compositeChatId, partIds);
+    const msgs = partIds.map((id) => getCachedMessage(accountId, compositeChatId, id)).filter(Boolean);
+    if (!msgs.length) throw new AppError("NOT_FOUND", "This item is not available anymore.", 404);
     const c = await ensureClient(acc);
-    await c.downloadMedia(msg, { outputFile: writer as any, signal });
+    for (const msg of msgs) await c.downloadMedia(msg, { outputFile: writer as any, signal });
   },
 
   async saveFile(item: MediaItem): Promise<void> {
-    const name = `${item.kind}-${item.messageId}${extFor(item)}`;
+    const name = item.fileName || `${item.kind}-${item.messageId}${extFor(item)}`;
     if (typeof window !== "undefined" && "showSaveFilePicker" in window) {
       try {
         const handle = await (window as any).showSaveFilePicker({ suggestedName: name });
@@ -1929,7 +2054,14 @@ const accountBackend: Backend & {
       const resolvedChatId = item.chatId || row?.chatId;
       if (!resolvedChatId) continue;
       const compositeChatId = resolvedChatId as string;
-      try { await fetchMessagesBatch(accountId, compositeChatId, [item.messageId]); } catch { /* ignore */ }
+      let ids = [item.messageId];
+      if (row?.splitGroup) {
+        try {
+          const sibs = await splitPartRows(String(accountId), compositeChatId, String(row.splitGroup));
+          if (sibs.length) ids = sibs.map((r) => Number(r.messageId));
+        } catch { /* ignore */ }
+      }
+      try { await fetchMessagesBatch(accountId, compositeChatId, ids); } catch { /* ignore */ }
     }
   },
 
@@ -2122,7 +2254,97 @@ export function setPriorityChatId(chatId: string | null): void {
   priorityChatId = chatId;
 }
 
-export async function sendBackupFile(chatId: string, file: File, accountId?: string | null): Promise<void> {
+const BIG_UPLOAD_THRESHOLD = 50 * 1024 * 1024;
+
+// Send one file (a whole file or one part) to a chat. Small files use sendFile.
+// Large files upload in 512 KB pieces, so the whole file is not held in memory.
+async function sendAccountFileWithProgress(
+  c: TelegramClient,
+  entity: any,
+  file: File,
+  caption: string,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<void> {
+  const size = file.size;
+  if (size <= BIG_UPLOAD_THRESHOLD) {
+    await c.sendFile(entity, {
+      file,
+      forceDocument: true,
+      caption,
+      progressCallback: (p: number) => onProgress?.(Math.min(size, p * size), size),
+    });
+    onProgress?.(size, size);
+    return;
+  }
+  const raw = c as any;
+  const fileId = helpers.generateRandomLong(true);
+  const dcId = Number(raw.session?.dcId || 2);
+  let partSize = 512 * 1024;
+  let maxParts = 4000;
+  try {
+    maxParts = Number(await raw._files.maxUploadParts()) || 4000;
+  } catch {
+    /* keep the default */
+  }
+  const totalParts = Math.max(1, Math.ceil(size / partSize));
+  const readSlice = async (offset: number, length: number) => Buffer.from(await file.slice(offset, offset + length).arrayBuffer());
+  let doneParts = 0;
+  onProgress?.(0, size);
+  const uploader = new FileUploader(raw._files, {
+    fileId,
+    size,
+    partSize,
+    dcId,
+    maxInflight: 2,
+    read: readSlice,
+    onPart: () => {
+      doneParts += 1;
+      onProgress?.(Math.min(size, (doneParts / totalParts) * size), size);
+    },
+  });
+  await uploader.run();
+  const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: file.name || "file" });
+  try {
+    rememberUpload(input, {
+      fileId,
+      size,
+      partSize,
+      partCount: uploader.partCount,
+      isBig: uploader.isBig,
+      dcId,
+      open: async () => ({ read: readSlice, close: async () => {} }),
+    });
+  } catch {
+    /* only needed for a retry after a file move */
+  }
+  const peer = await raw.getInputEntity(entity);
+  const attrs = utils.getAttributes(file as any, {
+    attributes: null,
+    mimeType: undefined,
+    forceDocument: true,
+    voiceNote: false,
+    videoNote: false,
+    supportsStreaming: false,
+    thumb: null,
+  } as any);
+  const media = new Api.InputMediaUploadedDocument({
+    file: input,
+    mimeType: attrs.mimeType,
+    attributes: attrs.attrs,
+    forceFile: true,
+  } as any);
+  await c.invoke(new Api.messages.SendMedia({ peer, message: caption, media } as any));
+  onProgress?.(size, size);
+}
+
+// Send a backup file. Files over ACCOUNT_PART_SIZE are split into parts with a caption marker.
+// The gallery joins the parts again and plays or downloads them as one file.
+export async function sendBackupFile(
+  chatId: string,
+  file: File,
+  accountId?: string | null,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<void> {
   const derived = chatId.includes(":") ? chatId.split(":")[0] : null;
   const chosen = accountId || derived || accountOrder[0];
   const acc = chosen ? accounts.get(chosen) : null;
@@ -2130,7 +2352,25 @@ export async function sendBackupFile(chatId: string, file: File, accountId?: str
   const c = await ensureClient(acc);
   const rawChatId = chatId.includes(":") ? chatId.split(":").slice(1).join(":") : chatId;
   const entity = await resolveEntity(acc, rawChatId);
-  await c.sendFile(entity, { file, forceDocument: true, caption: file.name });
+  const total = file.size;
+  onProgress?.(0, total);
+  if (total <= ACCOUNT_PART_SIZE) {
+    await sendAccountFileWithProgress(c, entity, file, file.name || "file", onProgress);
+    return;
+  }
+  const displayName = file.name || "file";
+  const mime = file.type || guessMimeFromName(displayName);
+  const group = newSplitGroup();
+  const count = Math.ceil(total / ACCOUNT_PART_SIZE);
+  for (let i = 0; i < count; i += 1) {
+    const start = i * ACCOUNT_PART_SIZE;
+    const end = Math.min(total, start + ACCOUNT_PART_SIZE);
+    const partName = partFileName(displayName, i, count);
+    const part = new File([file.slice(start, end)], partName, { type: mime });
+    const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: ACCOUNT_PART_SIZE, mime, name: displayName });
+    await sendAccountFileWithProgress(c, entity, part, marker, (loaded) => onProgress?.(Math.min(total, start + loaded), total));
+    onProgress?.(end, total);
+  }
 }
 
 export { accountBackend };

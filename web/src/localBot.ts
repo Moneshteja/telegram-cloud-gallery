@@ -2,6 +2,7 @@
 // to Telegram. Bot tokens, chat lists and media data never go to our server.
 import { AppError } from "./errors";
 import type { MediaKind, UserInfo } from "./types";
+import { BOT_PART_SIZE, guessMimeFromName, makeSplitCaption, newSplitGroup, partFileName } from "./split";
 
 const API = "https://api.telegram.org";
 const BOTS_KEY = "cg_local_bots_v1";
@@ -506,26 +507,90 @@ export async function getChatInfo(token: string, chatId: string): Promise<{ id: 
   return { id: String(chat.id ?? chatId), title: chatTitleOf(chat) };
 }
 
-// Send one backup file to a Telegram chat through the bot, straight from this browser.
-export async function sendBackupFile(token: string, chatId: string, file: File, caption?: string): Promise<{ ok: boolean; error: string }> {
-  if (file.size > 50 * 1024 * 1024) return { ok: false, error: "This file is larger than 50 MB." };
-  const isImage = String(file.type || "").toLowerCase().startsWith("image/");
+export type SendProgress = (loaded: number, total: number) => void;
+
+// Upload one form with XMLHttpRequest, so the caller can show upload progress.
+function uploadForm(url: string, form: FormData, onProgress?: (loaded: number, total: number) => void): Promise<BotResponse<unknown>> {
+  return new Promise((resolve, reject) => {
+    if (typeof XMLHttpRequest === "undefined") {
+      withTimeout(300000, (signal) => fetch(url, { method: "POST", body: form, signal }))
+        .then((res) => res.json().catch(() => ({})))
+        .then((data) => resolve(data as BotResponse<unknown>))
+        .catch(() => reject(new Error("network")));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.timeout = 300000;
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress?.(e.loaded, e.total);
+    };
+    xhr.onload = () => {
+      try {
+        resolve(JSON.parse(xhr.responseText || "{}") as BotResponse<unknown>);
+      } catch {
+        resolve({ ok: false, description: "", error_code: xhr.status } as BotResponse<unknown>);
+      }
+    };
+    xhr.onerror = () => reject(new Error("network"));
+    xhr.ontimeout = () => reject(new Error("timeout"));
+    xhr.onabort = () => reject(new Error("abort"));
+    xhr.send(form);
+  });
+}
+
+async function sendBotPart(
+  token: string,
+  chatId: string,
+  file: File,
+  fileName: string,
+  caption: string | undefined,
+  onProgress: ((loaded: number, total: number) => void) | undefined,
+  allowPhoto: boolean,
+): Promise<{ ok: boolean; error: string }> {
+  const isImage = allowPhoto && String(file.type || "").toLowerCase().startsWith("image/");
   const method = isImage ? "sendPhoto" : "sendDocument";
   const fieldName = isImage ? "photo" : "document";
   const form = new FormData();
   form.append("chat_id", chatId);
-  form.append(fieldName, file, file.name || "file");
+  form.append(fieldName, file, fileName || "file");
   if (caption && caption.trim()) form.append("caption", caption.trim().slice(0, 1024));
   try {
-    const res = await withTimeout(180000, (signal) => fetch(`${API}/bot${token}/${method}`, { method: "POST", body: form, signal }));
-    const data = (await res.json().catch(() => ({}))) as BotResponse<unknown>;
+    const data = await uploadForm(`${API}/bot${token}/${method}`, form, onProgress);
     if (!data || data.ok !== true) {
-      return { ok: false, error: botMessage(data?.description || "", data?.error_code ?? res.status) };
+      return { ok: false, error: botMessage(data?.description || "", data?.error_code ?? 0) };
     }
     return { ok: true, error: "" };
   } catch {
     return { ok: false, error: "Cannot reach Telegram. Check your internet connection and try again." };
   }
+}
+
+// Send one backup file to a Telegram chat through the bot, straight from this browser.
+// Files larger than BOT_PART_SIZE are split into parts. Each part is a document with a caption marker.
+export async function sendBackupFile(token: string, chatId: string, file: File, caption?: string, onProgress?: SendProgress): Promise<{ ok: boolean; error: string }> {
+  const total = file.size;
+  onProgress?.(0, total);
+  if (total <= BOT_PART_SIZE) {
+    const res = await sendBotPart(token, chatId, file, file.name || "file", caption, (loaded) => onProgress?.(loaded, total), true);
+    if (res.ok) onProgress?.(total, total);
+    return res;
+  }
+  const displayName = (caption && caption.trim()) || file.name || "file";
+  const mime = file.type || guessMimeFromName(displayName);
+  const group = newSplitGroup();
+  const count = Math.ceil(total / BOT_PART_SIZE);
+  for (let i = 0; i < count; i += 1) {
+    const start = i * BOT_PART_SIZE;
+    const end = Math.min(total, start + BOT_PART_SIZE);
+    const partName = partFileName(displayName, i, count);
+    const part = new File([file.slice(start, end)], partName, { type: mime });
+    const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName });
+    const res = await sendBotPart(token, chatId, part, partName, marker, (loaded) => onProgress?.(start + loaded, total), false);
+    if (!res.ok) return { ok: false, error: `Part ${i + 1} of ${count}: ${res.error}` };
+    onProgress?.(end, total);
+  }
+  return { ok: true, error: "" };
 }
 
 export { botIdOf };

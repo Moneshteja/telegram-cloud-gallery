@@ -2,10 +2,17 @@
 // Serves account videos to the page as byte ranges (HTTP Range).
 // The page supplies bytes from Telegram on demand, so the browser can play,
 // buffer ahead and seek like a normal video URL, without downloading the whole file.
-const STREAM_VERSION = 3;
-const STREAM_PREFIX = "/__tgstream/";
-const STREAM_SCOPE = new URL(self.registration.scope).pathname.replace(/\/$/, "");
-const SCOPE_PREFIX = STREAM_SCOPE + STREAM_PREFIX;
+const STREAM_VERSION = 4;
+// The app can live under a path (for example /telegram-cloud-gallery/ on GitHub Pages),
+// so the stream path is built from the worker scope, not from the site root.
+function streamPrefix() {
+  try {
+    const path = new URL(self.registration.scope).pathname;
+    return (path.endsWith("/") ? path : path + "/") + "__tgstream/";
+  } catch {
+    return "/__tgstream/";
+  }
+}
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -46,13 +53,14 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   // The page calls this now and then while a video plays. Each call wakes the
   // worker and resets its idle timer, so it is not stopped in the middle of a video.
-  if (url.pathname === SCOPE_PREFIX + "ping") {
+  const PREFIX = streamPrefix();
+  if (url.pathname === PREFIX + "ping") {
     event.respondWith(
       new Response("ok", { status: 200, headers: { "Content-Type": "text/plain", "Cache-Control": "no-store" } }),
     );
     return;
   }
-  if (!url.pathname.startsWith(SCOPE_PREFIX)) return;
+  if (!url.pathname.startsWith(PREFIX)) return;
   if (event.request.method !== "GET") return;
   event.respondWith(handleStream(event, url));
 });

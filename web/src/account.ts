@@ -1169,7 +1169,9 @@ async function serveStreamRange(
   let client: TelegramClient | null = null;
   let fileMsg: any = null;
   let file: StreamFile | null = null;
-  // A split video has several documents. The stream reads them one after the other as one file.
+  // A split video has several documents. It has a splitGroup row in the database.
+  // Normal videos never use this list. They use the old single-file path.
+  let splitMode = false;
   let fileParts: { id: number; file: StreamFile | null; size: number }[] = [];
   let lastAbort: AbortController | null = null;
   let currentPart: { key: string; bytes: Uint8Array } | null = null;
@@ -1239,6 +1241,7 @@ async function serveStreamRange(
   }
 
   function finish(): void {
+    if (!splitMode) streamErrors.delete(key);
     stop({ type: "done" });
   }
 
@@ -1250,6 +1253,26 @@ async function serveStreamRange(
     stop({ type: "error", message });
   }
 
+  // Normal video: fetch the one message again when its file link is old.
+  async function reloadMessage(): Promise<void> {
+    if (!client) return;
+    const acc = accounts.get(accountId);
+    if (!acc) return;
+    try {
+      const entity = await resolveEntity(acc, rawChatIdOf(compositeChatId));
+      const msgs = await client.getMessages(entity, { ids: [messageId] });
+      const msg = Array.isArray(msgs) ? msgs[0] : msgs;
+      if (!msg) return;
+      messageCache.set(msgKey(accountId, compositeChatId, messageId), msg);
+      fileMsg = msg;
+      const next = streamFileOf(msg, client);
+      if (next) file = next;
+    } catch {
+      /* keep the old location */
+    }
+  }
+
+  // Split video: fetch one part message again when its file link is old.
   async function reloadPart(index: number): Promise<void> {
     if (!client) return;
     const acc = accounts.get(accountId);
@@ -1303,7 +1326,7 @@ async function serveStreamRange(
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= STREAM_MAX_ATTEMPTS; attempt++) {
       if (stopped) throw new Error("The video stream was closed.");
-      const partFile = fileParts[info.seg]?.file;
+      const partFile = splitMode ? fileParts[info.seg]?.file : file;
       if (!partFile) throw new Error("This video is not available anymore.");
       const abort = new AbortController();
       lastAbort = abort;
@@ -1341,11 +1364,15 @@ async function serveStreamRange(
         const errorMessage = String((e as any)?.errorMessage || (e instanceof Error ? e.message : e) || "");
         const newDc = Number((e as any)?.newDc || 0);
         if (newDc > 0 || /^FILE_MIGRATE/i.test(errorMessage)) {
-          if (newDc > 0 && fileParts[info.seg]?.file) fileParts[info.seg].file = { ...fileParts[info.seg].file!, dcId: newDc };
+          if (newDc > 0) {
+            if (splitMode && fileParts[info.seg]?.file) fileParts[info.seg].file = { ...fileParts[info.seg].file!, dcId: newDc };
+            else if (!splitMode && file) file = { ...file, dcId: newDc };
+          }
           continue;
         }
         if (/FILE_REFERENCE|FILE_TOKEN/i.test(errorMessage)) {
-          await reloadPart(info.seg);
+          if (splitMode) await reloadPart(info.seg);
+          else await reloadMessage();
           continue;
         }
         console.warn("CG stream: part failed", { seg: info.seg, localChunk: info.localChunk, attempt, error: errorMessage });
@@ -1369,11 +1396,24 @@ async function serveStreamRange(
           scheduleGate();
           return;
         }
-        const info = locateChunk(pos);
-        if (!info) {
-          if (pos >= rangeEnd) finish();
-          else fail(new Error("The video data is not complete. Try again."));
-          return;
+        // Normal video: old single-file path. There is one Telegram document.
+        // Split video: find the part that holds this byte position.
+        let info: { seg: number; localChunk: number; cacheKey: string; offsetInChunk: number } | null;
+        if (splitMode) {
+          info = locateChunk(pos);
+          if (!info) {
+            if (pos >= rangeEnd) finish();
+            else fail(new Error("The video data is not complete. Try again."));
+            return;
+          }
+        } else {
+          const partIndex = Math.floor(pos / STREAM_PART_SIZE);
+          info = {
+            seg: 0,
+            localChunk: partIndex,
+            cacheKey: streamPartKey(accountId, compositeChatId, messageId, partIndex),
+            offsetInChunk: pos - partIndex * STREAM_PART_SIZE,
+          };
         }
         if (!currentPart || currentPart.key !== info.cacheKey) {
           const part = await fetchPart(info);
@@ -1382,7 +1422,9 @@ async function serveStreamRange(
         }
         const offsetInPart = info.offsetInChunk;
         if (offsetInPart >= currentPart.bytes.length) {
-          if (pos >= rangeEnd) finish();
+          // Normal video: the old code closes the stream here.
+          // Split video: a short part is an error.
+          if (pos >= rangeEnd || !splitMode) finish();
           else fail(new Error("Telegram returned less video data than expected. Try again."));
           return;
         }
@@ -1435,47 +1477,37 @@ async function serveStreamRange(
     const acc = accounts.get(accountId);
     if (!acc) throw new Error("Connect your Telegram account first.");
     streamErrors.delete(key);
-    client = await ensureClient(acc);
-    if (stopped) return;
-    let partIds: number[] = [messageId];
-    let partRows: any[] = [];
+    // Split videos have a splitGroup value in their saved media row. Normal videos do not.
+    let splitRows: any[] | null = null;
     try {
       const first = await getByKey<any>("media", key);
       if (first?.splitGroup) {
         const siblings = await splitPartRows(accountId, compositeChatId, String(first.splitGroup));
-        if (siblings.length > 1) {
-          partIds = siblings.map((r) => Number(r.messageId));
-          partRows = siblings;
-        }
+        if (siblings.length > 1) splitRows = siblings;
       }
     } catch {
-      /* use the single item */
+      /* treat it as a normal video */
     }
-    await fetchMessagesBatch(accountId, compositeChatId, partIds);
-    fileMsg = getCachedMessage(accountId, compositeChatId, partIds[0]);
-    if (!fileMsg) throw new Error("This video is not available anymore.");
-    if (stopped) return;
-    fileParts = [];
-    for (let i = 0; i < partIds.length; i += 1) {
-      const id = partIds[i];
-      const msg = getCachedMessage(accountId, compositeChatId, id);
-      const sf = msg ? streamFileOf(msg, client) : null;
-      if (!sf) continue;
-      let size = sf.size;
-      if (partIds.length > 1) {
+    if (splitRows) {
+      // Split video: join the parts as one file.
+      splitMode = true;
+      await fetchMessagesBatch(accountId, compositeChatId, splitRows.map((r) => Number(r.messageId)));
+      if (stopped) return;
+      fileParts = [];
+      for (const row of splitRows) {
+        const id = Number(row.messageId);
+        const msg = getCachedMessage(accountId, compositeChatId, id);
+        const sf = msg ? streamFileOf(msg, client!) : null;
+        if (!sf) continue;
         // Use the saved byte size of each part when it is known.
-        const rowPart = Number(partRows[i]?.splitBytes || 0);
+        let size = sf.size;
+        const rowPart = Number(row.splitBytes || 0);
         if (rowPart > 0) size = rowPart;
-        else if (!(size > 0)) size = Number(partRows[i]?.size || 0);
+        else if (!(size > 0)) size = Number(row.size || 0);
+        fileParts.push({ id, file: sf, size });
       }
-      fileParts.push({ id, file: sf, size });
-    }
-    if (!fileParts.length) throw new Error("This video is not available anymore.");
-    if (fileParts.length === 1) {
-      // One file: the size from the player is the exact size it asked for.
-      if (totalSize > 0) fileParts[0].size = totalSize;
-    } else {
-      // Keep the join exact: the parts must add up to the size the player asked for.
+      if (!fileParts.length) throw new Error("This video is not available anymore.");
+      // The parts must add up to the size the player asked for.
       let remaining = totalSize;
       for (const p of fileParts) {
         if (!(p.size > 0)) throw new Error("This video is not complete. Send it again.");
@@ -1483,9 +1515,19 @@ async function serveStreamRange(
         remaining -= p.size;
       }
       if (remaining > 0) throw new Error("This video is not complete. Send it again.");
+      file = fileParts[0].file;
+    } else {
+      // Normal video: old single-file path. No split checks here.
+      await fetchMessagesBatch(accountId, compositeChatId, [messageId]);
+      fileMsg = getCachedMessage(accountId, compositeChatId, messageId);
+      if (!fileMsg) throw new Error("This video is not available anymore.");
+      if (stopped) return;
+      client = await ensureClient(acc);
+      if (stopped) return;
+      file = streamFileOf(fileMsg, client!);
+      if (!file) throw new Error("This video is not available anymore.");
     }
-    file = fileParts[0].file;
-    console.info("CG stream: range start", { start, end, totalSize, parts: fileParts.length, bps: Math.round(bps), chunkSize });
+    console.info("CG stream: range start", { start, end, totalSize, split: splitMode, parts: splitMode ? fileParts.length : 1, bps: Math.round(bps), chunkSize });
     await pump();
   } catch (e) {
     fail(e);

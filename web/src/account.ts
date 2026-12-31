@@ -1166,6 +1166,8 @@ async function serveStreamRange(
   let stopped = false;
   let allowance = 0;
   let pumping = false;
+  // Pulls can arrive before the video is set up. Hold them until setup is done.
+  let ready = false;
   let sent = 0;
   let gateTimer: number | null = null;
   let client: TelegramClient | null = null;
@@ -1388,7 +1390,7 @@ async function serveStreamRange(
   }
 
   async function pump(): Promise<void> {
-    if (pumping || stopped) return;
+    if (pumping || stopped || !ready) return;
     pumping = true;
     try {
       while (allowance > 0 && !stopped) {
@@ -1550,6 +1552,7 @@ async function serveStreamRange(
         throw new Error("This video is not available anymore.");
       }
     }
+    ready = true;
     console.info("CG stream: range start", { start, end, totalSize, split: splitMode, parts: splitMode ? fileParts.length : 1, bps: Math.round(bps), chunkSize });
     await pump();
   } catch (e) {

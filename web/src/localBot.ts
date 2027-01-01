@@ -3,6 +3,7 @@
 import { AppError } from "./errors";
 import type { MediaKind, UserInfo } from "./types";
 import { BOT_PART_SIZE, guessMimeFromName, makeSplitCaption, newSplitGroup, partFileName } from "./split";
+import { clearUploadProgress, loadUploadProgress, saveUploadProgress } from "./uploadCache";
 
 const API = "https://api.telegram.org";
 const BOTS_KEY = "cg_local_bots_v1";
@@ -382,7 +383,7 @@ function extractBotMedia(msg: MsgLike): Omit<LocalBotItem, "chatId" | "chatTitle
       width: null,
       height: null,
       duration: posNum(doc.duration),
-      size: posNum(doc.file_size),
+      size: posNum(doc.size),
       mime: mime || "application/octet-stream",
       fileName: name || null,
       fileId: doc.file_id,
@@ -567,6 +568,7 @@ async function sendBotPart(
   if (signal?.aborted) return { ok: false, error: "Cancelled." };
   const isImage = allowPhoto && String(file.type || "").toLowerCase().startsWith("image/");
   const method = isImage ? "sendPhoto" : "sendDocument";
+  const method = isImage ? "sendPhoto" : "sendDocument";
   const fieldName = isImage ? "photo" : "document";
   const form = new FormData();
   form.append("chat_id", chatId);
@@ -587,29 +589,57 @@ async function sendBotPart(
 // Send one backup file to a Telegram chat through the bot, straight from this browser.
 // Files larger than BOT_PART_SIZE are split into parts. Each part is a document with a caption marker.
 // The signal cancels this file only.
-export async function sendBackupFile(token: string, chatId: string, file: File, caption?: string, onProgress?: SendProgress, signal?: AbortSignal): Promise<{ ok: boolean; error: string }> {
+export async function sendBackupFile(token: string, chatId: string, file: File, caption?: string, onProgress?: SendProgress, signal?: AbortSignal, resumeKey?: string): Promise<{ ok: boolean; error: string }> {
   const total = file.size;
+  const key = resumeKey || `bot:${chatId}:${file.name}:${file.size}:${file.lastModified}`;
   onProgress?.(0, total);
   if (total <= BOT_PART_SIZE) {
     const res = await sendBotPart(token, chatId, file, file.name || "file", caption, (loaded) => onProgress?.(loaded, total), true, signal);
-    if (res.ok) onProgress?.(total, total);
+    if (res.ok) { onProgress?.(total, total); clearUploadProgress(key); }
     return res;
   }
   const displayName = (caption && caption.trim()) || file.name || "file";
   const mime = file.type || guessMimeFromName(displayName);
-  const group = newSplitGroup();
   const count = Math.ceil(total / BOT_PART_SIZE);
+  let progress = loadUploadProgress(key);
+  if (!progress || progress.size !== total || progress.mode !== "bot") {
+    progress = { key, mode: "bot", name: file.name, size: total, lastModified: file.lastModified, completed: [], updatedAt: Date.now() };
+  }
+  let group = progress.group;
+  if (!group) { group = newSplitGroup(); progress.group = group; }
+  progress.partSize = BOT_PART_SIZE;
+  const completed = new Set<number>(Array.isArray(progress.completed) ? progress.completed : []);
+  // Report already sent bytes.
+  let doneBytes = 0;
+  for (const idx of completed) {
+    const start = idx * BOT_PART_SIZE;
+    doneBytes += Math.min(BOT_PART_SIZE, total - start);
+  }
+  onProgress?.(Math.min(total, doneBytes), total);
+  saveUploadProgress(progress);
+
   for (let i = 0; i < count; i += 1) {
-    if (signal?.aborted) return { ok: false, error: "Cancelled." };
+    if (signal?.aborted) { saveUploadProgress(progress); return { ok: false, error: "Cancelled." }; }
     const start = i * BOT_PART_SIZE;
     const end = Math.min(total, start + BOT_PART_SIZE);
+    if (completed.has(i)) {
+      onProgress?.(end, total);
+      continue;
+    }
     const partName = partFileName(displayName, i, count);
     const part = new File([file.slice(start, end)], partName, { type: mime });
     const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName });
     const res = await sendBotPart(token, chatId, part, partName, marker, (loaded) => onProgress?.(start + loaded, total), false, signal);
-    if (!res.ok) return { ok: false, error: signal?.aborted ? "Cancelled." : `Part ${i + 1} of ${count}: ${res.error}` };
+    if (!res.ok) {
+      saveUploadProgress(progress);
+      return { ok: false, error: signal?.aborted ? "Cancelled." : `Part ${i + 1} of ${count}: ${res.error}` };
+    }
+    completed.add(i);
+    progress.completed = Array.from(completed);
+    saveUploadProgress(progress);
     onProgress?.(end, total);
   }
+  clearUploadProgress(key);
   return { ok: true, error: "" };
 }
 

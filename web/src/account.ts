@@ -9,6 +9,8 @@ import * as localBot from "./localBot";
 import type { Backend, ChatInfo, IndexStatus, MediaItem, StatusResponse, UserInfo, YearCount } from "./types";
 import { MEDIA_PAGE_SIZE } from "./types";
 import { ACCOUNT_PART_SIZE, guessMimeFromName, kindForSplitName, makeSplitCaption, newSplitGroup, parseSplitCaption, partFileName, type SplitMarker } from "./split";
+import * as backupResume from "./backupResume";
+import bigInt from "big-integer";
 
 const API_ID = 1025907;
 const API_HASH = "452b0359b988148995f22ff0f4229750";
@@ -2350,6 +2352,7 @@ async function sendAccountFileWithProgress(
   caption: string,
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal,
+  resume?: { key: string; record: backupResume.ResumeRecord },
 ): Promise<void> {
   if (signal?.aborted) throw new Error("Cancelled.");
   const size = file.size;
@@ -2365,7 +2368,6 @@ async function sendAccountFileWithProgress(
     return;
   }
   const raw = c as any;
-  const fileId = helpers.generateRandomLong(true);
   const dcId = Number(raw.session?.dcId || 2);
   let partSize = 512 * 1024;
   let maxParts = 4000;
@@ -2376,62 +2378,161 @@ async function sendAccountFileWithProgress(
   }
   const totalParts = Math.max(1, Math.ceil(size / partSize));
   const readSlice = async (offset: number, length: number) => Buffer.from(await file.slice(offset, offset + length).arrayBuffer());
-  let doneParts = 0;
-  onProgress?.(0, size);
-  const uploader = new FileUploader(raw._files, {
-    fileId,
-    size,
-    partSize,
-    dcId,
-    maxInflight: 2,
-    read: readSlice,
-    signal,
-    onPart: () => {
-      doneParts += 1;
-      onProgress?.(Math.min(size, (doneParts / totalParts) * size), size);
-    },
-  } as any);
-  try {
-    await uploader.run();
-  } catch (e) {
-    if (signal?.aborted) throw new Error("Cancelled.");
-    throw e;
+
+  // Resume support: reuse the same fileId and already-uploaded parts if a record exists.
+  const rec = resume?.record || null;
+  let savedUpload = rec && rec.upload ? rec.upload : null;
+  if (savedUpload && (savedUpload.partSize !== partSize || savedUpload.partCount !== totalParts)) {
+    savedUpload = null; // mismatched; start fresh
   }
-  if (signal?.aborted) throw new Error("Cancelled.");
-  const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: file.name || "file" });
-  try {
-    rememberUpload(input, {
+  let fileId: any = savedUpload ? bigInt(savedUpload.fileId) : helpers.generateRandomLong(true);
+  let bits = savedUpload ? backupResume.base64ToBits(savedUpload.bits, totalParts) : backupResume.newBits(totalParts);
+  let doneParts = savedUpload ? backupResume.countBits(bits, totalParts) : 0;
+  if (savedUpload && doneParts > 0) {
+    onProgress?.(Math.min(size, backupResume.doneBytesFor(bits, totalParts, partSize, size)), size);
+  } else {
+    onProgress?.(0, size);
+  }
+
+  // Persist helper: throttled write of the upload record.
+  let lastPersist = 0;
+  const persistUpload = () => {
+    if (!resume) return;
+    const now = Date.now();
+    if (now - lastPersist < 1000) return;
+    lastPersist = now;
+    resume.record.upload = {
+      fileId: String(fileId),
+      partSize,
+      partCount: totalParts,
+      bits: backupResume.bitsToBase64(bits),
+      doneCount: backupResume.countBits(bits, totalParts),
+    };
+    backupResume.writeResume(resume.key, resume.record);
+  };
+
+  // Write an initial record (so a crash before the first part is still resumable).
+  if (resume) {
+    if (!resume.record.upload) {
+      resume.record.upload = {
+        fileId: String(fileId),
+        partSize,
+        partCount: totalParts,
+        bits: backupResume.bitsToBase64(bits),
+        doneCount: doneParts,
+      };
+      backupResume.writeResume(resume.key, resume.record);
+    }
+  }
+
+  let attempt = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    attempt += 1;
+    // Seed already-done parts into the PartsManager before run().
+    const uploader = new FileUploader(raw._files, {
       fileId,
       size,
       partSize,
-      partCount: uploader.partCount,
-      isBig: uploader.isBig,
       dcId,
-      open: async () => ({ read: readSlice, close: async () => {} }),
-    });
-  } catch {
-    /* only needed for a retry after a file move */
+      maxInflight: 2,
+      read: readSlice,
+      signal,
+      onPart: () => {
+        doneParts += 1;
+        onProgress?.(Math.min(size, (doneParts / totalParts) * size), size);
+      },
+    } as any);
+    // Patch onPartOk to record completed part ids.
+    const origOnPartOk = uploader.parts.onPartOk.bind(uploader.parts);
+    uploader.parts.onPartOk = (part: any, received: number) => {
+      origOnPartOk(part, received);
+      backupResume.setBit(bits, part.id);
+      persistUpload();
+    };
+    // Seed previously completed parts.
+    for (let i = 0; i < totalParts; i += 1) {
+      if (!backupResume.hasBit(bits, i)) continue;
+      const offset = i * partSize;
+      const partSizeI = Math.min(partSize, size - offset);
+      try {
+        uploader.parts.onPartOk({ id: i, offset, size: partSizeI }, partSizeI);
+      } catch {
+        /* ignore */
+      }
+    }
+    // doneParts reflects seeded count + new parts; reset counter base.
+    doneParts = backupResume.countBits(bits, totalParts);
+    onProgress?.(Math.min(size, backupResume.doneBytesFor(bits, totalParts, partSize, size)), size);
+
+    let ranOk = true;
+    try {
+      await uploader.run();
+    } catch (e) {
+      if (signal?.aborted) throw new Error("Cancelled.");
+      ranOk = false;
+      throw e;
+    }
+    if (signal?.aborted) throw new Error("Cancelled.");
+
+    // Force a final persist with all bits.
+    lastPersist = 0;
+    persistUpload();
+
+    const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: file.name || "file" });
+    try {
+      rememberUpload(input, {
+        fileId,
+        size,
+        partSize,
+        partCount: uploader.partCount,
+        isBig: uploader.isBig,
+        dcId,
+        open: async () => ({ read: readSlice, close: async () => {} }),
+      });
+    } catch {
+      /* only needed for a retry after a file move */
+    }
+    const peer = await raw.getInputEntity(entity);
+    const attrs = utils.getAttributes(file as any, {
+      attributes: null,
+      mimeType: undefined,
+      forceDocument: true,
+      voiceNote: false,
+      videoNote: false,
+      supportsStreaming: false,
+      thumb: null,
+    } as any);
+    const media = new Api.InputMediaUploadedDocument({
+      file: input,
+      mimeType: attrs.mimeType,
+      attributes: attrs.attrs,
+      forceFile: true,
+    } as any);
+    if (signal?.aborted) throw new Error("Cancelled.");
+    try {
+      await c.invoke(new Api.messages.SendMedia({ peer, message: caption, media } as any));
+    } catch (e: any) {
+      if (signal?.aborted) throw new Error("Cancelled.");
+      const msg = String(e?.errorMessage || e?.message || "");
+      // If Telegram no longer has the uploaded parts (expired session / dropped),
+      // retry the whole file once with a fresh fileId.
+      if (attempt === 1 && /FILE_PART/i.test(msg)) {
+        fileId = helpers.generateRandomLong(true);
+        bits = backupResume.newBits(totalParts);
+        doneParts = 0;
+        if (resume) {
+          resume.record.upload = null;
+          backupResume.writeResume(resume.key, resume.record);
+        }
+        continue;
+      }
+      throw e;
+    }
+    if (signal?.aborted) throw new Error("Cancelled.");
+    onProgress?.(size, size);
+    break;
   }
-  const peer = await raw.getInputEntity(entity);
-  const attrs = utils.getAttributes(file as any, {
-    attributes: null,
-    mimeType: undefined,
-    forceDocument: true,
-    voiceNote: false,
-    videoNote: false,
-    supportsStreaming: false,
-    thumb: null,
-  } as any);
-  const media = new Api.InputMediaUploadedDocument({
-    file: input,
-    mimeType: attrs.mimeType,
-    attributes: attrs.attrs,
-    forceFile: true,
-  } as any);
-  if (signal?.aborted) throw new Error("Cancelled.");
-  await c.invoke(new Api.messages.SendMedia({ peer, message: caption, media } as any));
-  if (signal?.aborted) throw new Error("Cancelled.");
-  onProgress?.(size, size);
 }
 
 // Send a backup file. Files over ACCOUNT_PART_SIZE are split into parts with a caption marker.
@@ -2443,6 +2544,7 @@ export async function sendBackupFile(
   accountId?: string | null,
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal,
+  resumeKey?: string,
 ): Promise<void> {
   if (signal?.aborted) throw new Error("Cancelled.");
   const derived = chatId.includes(":") ? chatId.split(":")[0] : null;
@@ -2453,26 +2555,61 @@ export async function sendBackupFile(
   const rawChatId = chatId.includes(":") ? chatId.split(":").slice(1).join(":") : chatId;
   const entity = await resolveEntity(acc, rawChatId);
   const total = file.size;
-  onProgress?.(0, total);
+  // Resume journal for this file.
+  const rKey = resumeKey || null;
+  let rec: backupResume.ResumeRecord | null = rKey ? backupResume.readResume(rKey) : null;
+  if (rec && !backupResume.matchesResume(rec, "account", chatId, accountId || null)) {
+    rec = null;
+  }
+  // Normal single file (no split).
   if (total <= ACCOUNT_PART_SIZE) {
-    await sendAccountFileWithProgress(c, entity, file, file.name || "file", onProgress, signal);
+    onProgress?.(0, total);
+    const resumeObj = rKey ? { key: rKey, record: rec || { version: 1, updatedAt: Date.now(), mode: "account", chatId, accountId: accountId || null, split: null, partsDone: 0, upload: null } } : undefined;
+    if (resumeObj && !rec) backupResume.writeResume(rKey!, resumeObj.record);
+    await sendAccountFileWithProgress(c, entity, file, file.name || "file", onProgress, signal, resumeObj);
+    if (rKey) backupResume.clearResume(rKey);
     return;
   }
   const displayName = file.name || "file";
   const mime = file.type || guessMimeFromName(displayName);
-  const group = newSplitGroup();
   const count = Math.ceil(total / ACCOUNT_PART_SIZE);
-  for (let i = 0; i < count; i += 1) {
+  // Split marker: reuse a saved group if the file and split layout match.
+  let group: string;
+  const savedSplit = rec && rec.split;
+  if (savedSplit && savedSplit.count === count && savedSplit.totalSize === total && savedSplit.partSize === ACCOUNT_PART_SIZE && savedSplit.name === displayName && savedSplit.mime === mime) {
+    group = savedSplit.group;
+  } else {
+    group = newSplitGroup();
+    rec = { version: 1, updatedAt: Date.now(), mode: "account", chatId, accountId: accountId || null, split: { group, count, totalSize: total, partSize: ACCOUNT_PART_SIZE, mime, name: displayName }, partsDone: 0, upload: null };
+    if (rKey) backupResume.writeResume(rKey, rec);
+  }
+  if (!rec) {
+    rec = { version: 1, updatedAt: Date.now(), mode: "account", chatId, accountId: accountId || null, split: { group, count, totalSize: total, partSize: ACCOUNT_PART_SIZE, mime, name: displayName }, partsDone: 0, upload: null };
+    if (rKey) backupResume.writeResume(rKey, rec);
+  }
+  if (!rec.split) {
+    rec.split = { group, count, totalSize: total, partSize: ACCOUNT_PART_SIZE, mime, name: displayName };
+    if (rKey) backupResume.writeResume(rKey, rec);
+  }
+  const startPart = Math.max(0, Math.min(count, rec.partsDone || 0));
+  for (let i = startPart; i < count; i += 1) {
     if (signal?.aborted) throw new Error("Cancelled.");
     const start = i * ACCOUNT_PART_SIZE;
     const end = Math.min(total, start + ACCOUNT_PART_SIZE);
     const partName = partFileName(displayName, i, count);
     const part = new File([file.slice(start, end)], partName, { type: mime });
     const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: ACCOUNT_PART_SIZE, mime, name: displayName });
-    await sendAccountFileWithProgress(c, entity, part, marker, (loaded) => onProgress?.(Math.min(total, start + loaded), total), signal);
+    // Reset per-part upload state before sending a new split part.
+    rec.upload = null;
+    if (rKey) backupResume.writeResume(rKey, rec);
+    await sendAccountFileWithProgress(c, entity, part, marker, (loaded) => onProgress?.(Math.min(total, start + loaded), total), signal, rKey ? { key: rKey, record: rec } : undefined);
     if (signal?.aborted) throw new Error("Cancelled.");
+    rec.partsDone = i + 1;
+    rec.upload = null;
+    if (rKey) backupResume.writeResume(rKey, rec);
     onProgress?.(end, total);
   }
+  if (rKey) backupResume.clearResume(rKey);
 }
 
 export { accountBackend };

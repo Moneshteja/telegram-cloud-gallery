@@ -924,7 +924,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
   // Upload. folderKey picks the chat of that folder. No key uses the top chat.
   // onProgress gets (bytes sent, total bytes) of this file, over all its parts.
-  async function uploadOne(file: File, folderKey?: string, onProgress?: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<{ ok: boolean; error: string }> {
+  async function uploadOne(file: File, folderKey?: string, onProgress?: (loaded: number, total: number) => void, signal?: AbortSignal, resumeKey?: string): Promise<{ ok: boolean; error: string }> {
     if (signal?.aborted) return { ok: false, error: "Cancelled." };
     const target = folderKey !== undefined ? chatForFolder(folderKey) : fallbackChat;
     if (!target) return { ok: false, error: "Choose a backup chat first." };
@@ -932,7 +932,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const saved = localBot.loadBackupBot();
       if (!saved) return { ok: false, error: "Connect a bot first." };
       try {
-        return await localBot.sendBackupFile(saved.token, target.id, file, file.name, onProgress, signal);
+        return await localBot.sendBackupFile(saved.token, target.id, file, file.name, onProgress, signal, resumeKey);
       } catch (e) {
         if (signal?.aborted) return { ok: false, error: "Cancelled." };
         return { ok: false, error: e instanceof Error ? e.message : "Upload failed." };
@@ -940,7 +940,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
     // account mode
     try {
-      await sendBackupFile(target.id, file, activeAccountId, onProgress, signal);
+      await sendBackupFile(target.id, file, activeAccountId, onProgress, signal, resumeKey);
       return { ok: true, error: "" };
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Upload failed.";
@@ -1017,7 +1017,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             err = "Cancelled.";
           } else {
             emitFileProgress(item.file.name, 0, file.size, true);
-            const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal);
+            const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal, item.sig);
             ok = res.ok;
             err = res.error;
             if (ok) emitFileProgress(item.file.name, file.size, file.size, true);
@@ -1148,7 +1148,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         setCancelling(false);
         let res: { ok: boolean; error: string } = { ok: false, error: "Upload failed." };
         try {
-          res = await uploadOne(entry.file, entry.key, (loaded, total) => emitFileProgress(entry.file.name, loaded, total), ctrl.signal);
+          res = await uploadOne(entry.file, entry.key, (loaded, total) => emitFileProgress(entry.file.name, loaded, total), ctrl.signal, fileSignature(entry.file));
         } catch (e) {
           res = { ok: false, error: ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Upload failed." };
         } finally {
@@ -1226,7 +1226,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setCancelling(false);
       let res: { ok: boolean; error: string } = { ok: false, error: "Upload failed." };
       try {
-        res = await uploadOne(file, undefined, (loaded, total) => emitFileProgress(file.name, loaded, total), ctrl.signal);
+        res = await uploadOne(file, undefined, (loaded, total) => emitFileProgress(file.name, loaded, total), ctrl.signal, fileSignature(file));
       } catch (e) {
         res = { ok: false, error: ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Upload failed." };
       } finally {

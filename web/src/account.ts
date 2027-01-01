@@ -1134,6 +1134,29 @@ function stopStreamPing(): void {
   }
 }
 
+// Track active video chunk downloads so background backup uploads yield bandwidth
+// while a gallery video is buffering, preventing playback stalls on mobile links.
+const VIDEO_YIELD_COOLDOWN_MS = 2500;
+let activeVideoFetches = 0;
+let lastVideoActivityAt = 0;
+function isVideoFetching(): boolean {
+  return activeVideoFetches > 0 || (lastVideoActivityAt > 0 && Date.now() - lastVideoActivityAt < VIDEO_YIELD_COOLDOWN_MS);
+}
+async function waitForVideoPriority(signal?: AbortSignal): Promise<void> {
+  while (isVideoFetching()) {
+    if (signal?.aborted) throw new Error("Cancelled.");
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, 250);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+}
+
 type StreamFile = { location: any; dcId: number; size: number };
 function streamFileOf(msg: any, client: TelegramClient): StreamFile | null {
   const doc = msg?.media?.document || msg?.document;
@@ -1347,12 +1370,20 @@ async function serveStreamRange(
         const dcId = partFile.dcId;
         const location = partFile.location;
         const files = (client as any)._files;
-        const res = await files.run(
-          "download",
-          dcId,
-          () => new Api.upload.GetFile({ location, offset: origin, limit: STREAM_PART_SIZE, precise: false } as any),
-          abort.signal,
-        );
+        activeVideoFetches += 1;
+        lastVideoActivityAt = Date.now();
+        let res: any;
+        try {
+          res = await files.run(
+            "download",
+            dcId,
+            () => new Api.upload.GetFile({ location, offset: origin, limit: STREAM_PART_SIZE, precise: false } as any),
+            abort.signal,
+          );
+        } finally {
+          activeVideoFetches = Math.max(0, activeVideoFetches - 1);
+          lastVideoActivityAt = Date.now();
+        }
         window.clearTimeout(timer);
         if (lastAbort === abort) lastAbort = null;
         if (stopped) throw new Error("The video stream was closed.");
@@ -2377,7 +2408,11 @@ async function sendAccountFileWithProgress(
     /* keep the default */
   }
   const totalParts = Math.max(1, Math.ceil(size / partSize));
-  const readSlice = async (offset: number, length: number) => Buffer.from(await file.slice(offset, offset + length).arrayBuffer());
+  const readSlice = async (offset: number, length: number) => {
+    await waitForVideoPriority(signal);
+    if (signal?.aborted) throw new Error("Cancelled.");
+    return Buffer.from(await file.slice(offset, offset + length).arrayBuffer());
+  };
   const partIndex = resume?.partIndex ?? 0;
 
   // Resume support: reuse the same fileId and already-uploaded 512 KB parts if they match this exact part.
@@ -2450,8 +2485,8 @@ async function sendAccountFileWithProgress(
         size,
         partSize,
         dcId,
-        // Match teleproto's 4-8 parallel upload sessions (4 MB resource budget); 6 x 512 KB = 3 MB in flight.
-        maxInflight: 6,
+        // 4 x 512 KB = 2 MB in flight: keeps DC2/DC4 upload sessions busy while cutting uplink bufferbloat during video playback.
+        maxInflight: 4,
         read: readSlice,
         signal,
         onPart: () => {

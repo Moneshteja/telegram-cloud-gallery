@@ -1095,7 +1095,11 @@ if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
 
 const STREAM_PART_SIZE = 512 * 1024;
 const STREAM_PART_CACHE_MAX = 64;
+// Prefetch 3 chunks ahead (1 active + 3 prefetched = 4 x 512 KB = 2 MB),
+// matching teleproto's DOWNLOAD_RESOURCE_LIMIT so parallel download sessions stay busy.
+const STREAM_PREFETCH_AHEAD = 3;
 const streamPartCache = new Map<string, Uint8Array>();
+const streamPartInflight = new Map<string, Promise<Uint8Array>>();
 function streamPartKey(accountId: string, chatId: string, messageId: number, partIndex: number): string {
   return `${accountId}:${chatId}:${messageId}:${partIndex}`;
 }
@@ -1323,72 +1327,123 @@ async function serveStreamRange(
     return null;
   }
 
-  async function fetchPart(info: { seg: number; localChunk: number; cacheKey: string }): Promise<Uint8Array> {
+  function fetchPart(info: { seg: number; localChunk: number; cacheKey: string }, isPrefetch = false): Promise<Uint8Array> {
     const cacheKey = info.cacheKey;
     const cached = getCachedPart(cacheKey);
-    if (cached) return cached;
-    if (!client) throw new Error("This video is not available anymore.");
+    if (cached) return Promise.resolve(cached);
+    const existing = streamPartInflight.get(cacheKey);
+    if (existing) return existing;
+    if (!client) return Promise.reject(new Error("This video is not available anymore."));
     const origin = info.localChunk * STREAM_PART_SIZE;
-    let lastError: unknown = null;
-    for (let attempt = 1; attempt <= STREAM_MAX_ATTEMPTS; attempt++) {
-      if (stopped) throw new Error("The video stream was closed.");
-      const partFile = splitMode ? fileParts[info.seg]?.file : file;
-      if (!partFile) throw new Error("This video is not available anymore.");
-      const abort = new AbortController();
-      lastAbort = abort;
-      const timer = window.setTimeout(() => {
-        try {
-          abort.abort();
-        } catch {
-          /* ignore */
-        }
-      }, STREAM_REQUEST_TIMEOUT_MS);
-      try {
-        const dcId = partFile.dcId;
-        const location = partFile.location;
-        const files = (client as any)._files;
-        const res = await files.run(
-          "download",
-          dcId,
-          () => new Api.upload.GetFile({ location, offset: origin, limit: STREAM_PART_SIZE, precise: false } as any),
-          abort.signal,
-        );
-        window.clearTimeout(timer);
-        if (lastAbort === abort) lastAbort = null;
+    const task = (async (): Promise<Uint8Array> => {
+      let lastError: unknown = null;
+      for (let attempt = 1; attempt <= STREAM_MAX_ATTEMPTS; attempt++) {
         if (stopped) throw new Error("The video stream was closed.");
-        const bytes = res && res.bytes ? res.bytes : null;
-        if (!bytes || !bytes.length) throw new Error("Telegram returned no data for this part.");
-        const part = new Uint8Array(bytes.length);
-        part.set(bytes);
-        putCachedPart(cacheKey, part);
-        return part;
-      } catch (e) {
-        window.clearTimeout(timer);
-        if (lastAbort === abort) lastAbort = null;
-        if (stopped) throw e;
-        lastError = e;
-        const errorMessage = String((e as any)?.errorMessage || (e instanceof Error ? e.message : e) || "");
-        const newDc = Number((e as any)?.newDc || 0);
-        if (newDc > 0 || /^FILE_MIGRATE/i.test(errorMessage)) {
-          if (newDc > 0) {
-            if (splitMode && fileParts[info.seg]?.file) fileParts[info.seg].file = { ...fileParts[info.seg].file!, dcId: newDc };
-            else if (!splitMode && file) file = { ...file, dcId: newDc };
+        const partFile = splitMode ? fileParts[info.seg]?.file : file;
+        if (!partFile) throw new Error("This video is not available anymore.");
+        const abort = new AbortController();
+        if (!isPrefetch) lastAbort = abort;
+        const timer = window.setTimeout(() => {
+          try {
+            abort.abort();
+          } catch {
+            /* ignore */
           }
-          continue;
-        }
-        if (/FILE_REFERENCE|FILE_TOKEN/i.test(errorMessage)) {
-          if (splitMode) await reloadPart(info.seg);
-          else await reloadMessage();
-          continue;
-        }
-        console.warn("CG stream: part failed", { seg: info.seg, localChunk: info.localChunk, attempt, error: errorMessage });
-        if (attempt < STREAM_MAX_ATTEMPTS) {
-          await new Promise((resolve) => window.setTimeout(resolve, STREAM_RETRY_PAUSE_MS * attempt));
+        }, STREAM_REQUEST_TIMEOUT_MS);
+        try {
+          const dcId = partFile.dcId;
+          const location = partFile.location;
+          const files = (client as any)._files;
+          const res = await files.run(
+            "download",
+            dcId,
+            () => new Api.upload.GetFile({ location, offset: origin, limit: STREAM_PART_SIZE, precise: false } as any),
+            abort.signal,
+          );
+          window.clearTimeout(timer);
+          if (!isPrefetch && lastAbort === abort) lastAbort = null;
+          if (stopped) throw new Error("The video stream was closed.");
+          const bytes = res && res.bytes ? res.bytes : null;
+          if (!bytes || !bytes.length) throw new Error("Telegram returned no data for this part.");
+          const part = new Uint8Array(bytes.length);
+          part.set(bytes);
+          putCachedPart(cacheKey, part);
+          return part;
+        } catch (e) {
+          window.clearTimeout(timer);
+          if (!isPrefetch && lastAbort === abort) lastAbort = null;
+          if (stopped) throw e;
+          lastError = e;
+          const errorMessage = String((e as any)?.errorMessage || (e instanceof Error ? e.message : e) || "");
+          const newDc = Number((e as any)?.newDc || 0);
+          if (newDc > 0 || /^FILE_MIGRATE/i.test(errorMessage)) {
+            if (newDc > 0) {
+              if (splitMode && fileParts[info.seg]?.file) fileParts[info.seg].file = { ...fileParts[info.seg].file!, dcId: newDc };
+              else if (!splitMode && file) file = { ...file, dcId: newDc };
+            }
+            continue;
+          }
+          if (/FILE_REFERENCE|FILE_TOKEN/i.test(errorMessage)) {
+            if (splitMode) await reloadPart(info.seg);
+            else await reloadMessage();
+            continue;
+          }
+          if (!isPrefetch) {
+            console.warn("CG stream: part failed", { seg: info.seg, localChunk: info.localChunk, attempt, error: errorMessage });
+          }
+          if (attempt < STREAM_MAX_ATTEMPTS) {
+            await new Promise((resolve) => window.setTimeout(resolve, STREAM_RETRY_PAUSE_MS * attempt));
+          }
         }
       }
+      const reason = lastError instanceof Error && lastError.message ? lastError.message : "no answer";
+      throw new Error(`Telegram stopped sending this video (${reason}). Check your connection and try again.`);
+    })();
+    streamPartInflight.set(cacheKey, task);
+    task.finally(() => {
+      if (streamPartInflight.get(cacheKey) === task) streamPartInflight.delete(cacheKey);
+    }).catch(() => {});
+    return task;
+  }
+
+  // Prefetch the next STREAM_PREFETCH_AHEAD chunks in parallel so Telegram's
+  // multiple download sessions stay busy and 4 GB split videos do not stall.
+  function prefetchAhead(curPos: number, curInfo: { seg: number; localChunk: number; offsetInChunk: number }, limit: number): void {
+    if (stopped) return;
+    const curRemaining = splitMode
+      ? Math.min(
+          STREAM_PART_SIZE - curInfo.offsetInChunk,
+          Math.max(1, (fileParts[curInfo.seg]?.size || STREAM_PART_SIZE) - curInfo.localChunk * STREAM_PART_SIZE - curInfo.offsetInChunk),
+        )
+      : STREAM_PART_SIZE - curInfo.offsetInChunk;
+    let cursor = curPos + curRemaining;
+    for (let step = 0; step < STREAM_PREFETCH_AHEAD; step += 1) {
+      if (cursor >= limit) break;
+      let nextInfo: { seg: number; localChunk: number; cacheKey: string; offsetInChunk: number } | null;
+      if (splitMode) {
+        nextInfo = locateChunk(cursor);
+      } else {
+        const partIndex = Math.floor(cursor / STREAM_PART_SIZE);
+        nextInfo = {
+          seg: 0,
+          localChunk: partIndex,
+          cacheKey: streamPartKey(accountId, compositeChatId, messageId, partIndex),
+          offsetInChunk: 0,
+        };
+      }
+      if (!nextInfo) break;
+      if (!streamPartCache.has(nextInfo.cacheKey) && !streamPartInflight.has(nextInfo.cacheKey)) {
+        void fetchPart(nextInfo, true).catch(() => {});
+      }
+      // Advance past this chunk (handles split segment sizes that are not exact multiples of 512 KB).
+      if (splitMode) {
+        const segSize = fileParts[nextInfo.seg]?.size || STREAM_PART_SIZE;
+        const remainingInChunk = Math.min(STREAM_PART_SIZE - nextInfo.offsetInChunk, segSize - nextInfo.localChunk * STREAM_PART_SIZE - nextInfo.offsetInChunk);
+        cursor += Math.max(1, remainingInChunk);
+      } else {
+        cursor = (nextInfo.localChunk + 1) * STREAM_PART_SIZE;
+      }
     }
-    const reason = lastError instanceof Error && lastError.message ? lastError.message : "no answer";
-    throw new Error(`Telegram stopped sending this video (${reason}). Check your connection and try again.`);
   }
 
   async function pump(): Promise<void> {
@@ -1421,6 +1476,7 @@ async function serveStreamRange(
             offsetInChunk: pos - partIndex * STREAM_PART_SIZE,
           };
         }
+        prefetchAhead(pos, info, limit);
         if (!currentPart || currentPart.key !== info.cacheKey) {
           const part = await fetchPart(info);
           if (stopped) return;

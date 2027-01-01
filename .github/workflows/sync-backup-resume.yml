@@ -1,4 +1,6 @@
 name: sync backup resume
+permissions:
+  contents: write
 on:
   workflow_dispatch:
   push:

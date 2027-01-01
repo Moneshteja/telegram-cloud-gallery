@@ -34,12 +34,19 @@ export type ResumeRecord = {
   upload: ResumeUpload | null; // in-flight Telegram part upload for the current split part or whole file
 };
 
+function isSafeKey(key: string): boolean {
+  return !!key && key !== "__proto__" && key !== "constructor" && key !== "prototype";
+}
+
 export function readResume(key: string): ResumeRecord | null {
   try {
+    if (!isSafeKey(key)) return null;
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    const rec = parsed && parsed[key];
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!Object.prototype.hasOwnProperty.call(parsed, key)) return null;
+    const rec = parsed[key];
     if (!rec || typeof rec !== "object") return null;
     return rec as ResumeRecord;
   } catch {
@@ -49,11 +56,9 @@ export function readResume(key: string): ResumeRecord | null {
 
 export function writeResume(key: string, rec: ResumeRecord): void {
   try {
+    if (!isSafeKey(key)) return;
     const raw = localStorage.getItem(STORAGE_KEY);
     const map: any = raw ? JSON.parse(raw) : {};
-    if (!map || typeof map !== "object" || Array.isArray(map)) {
-      // reset if corrupt
-    }
     const target: Record<string, any> = (map && typeof map === "object" && !Array.isArray(map)) ? map : {};
     target[key] = { ...rec, version: 1, updatedAt: Date.now() };
     prune(target);
@@ -65,10 +70,12 @@ export function writeResume(key: string, rec: ResumeRecord): void {
 
 export function clearResume(key: string): void {
   try {
+    if (!isSafeKey(key)) return;
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    if (!Object.prototype.hasOwnProperty.call(parsed, key)) return;
     delete parsed[key];
     localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
   } catch {

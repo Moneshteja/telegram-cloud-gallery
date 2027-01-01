@@ -65,12 +65,25 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(handleStream(event, url));
 });
 
+function safeStreamMime(raw) {
+  const clean = String(raw || "").split(";")[0].trim().toLowerCase();
+  if (/^(video|audio)\/[a-z0-9.+-]+$/.test(clean)) return { mime: clean, safeInline: true };
+  return { mime: "application/octet-stream", safeInline: false };
+}
+
 async function handleStream(event, url) {
   const total = Number(url.searchParams.get("size") || 0);
-  const mime = url.searchParams.get("mime") || "video/mp4";
+  const { mime, safeInline } = safeStreamMime(url.searchParams.get("mime") || "video/mp4");
   const parsed = parseRange(event.request.headers.get("Range"), total);
-  if (total > 0 && parsed.start >= total) {
-    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${total}` } });
+  if ((total > 0 && parsed.start >= total) || (parsed.isRange && parsed.end >= 0 && parsed.end < parsed.start)) {
+    return new Response(null, {
+      status: 416,
+      headers: {
+        "Content-Range": `bytes */${total}`,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+      },
+    });
   }
   const start = parsed.start;
   let end = parsed.end;
@@ -135,6 +148,9 @@ async function handleStream(event, url) {
 
   const headers = new Headers();
   headers.set("Content-Type", mime);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Content-Security-Policy", "sandbox");
+  if (!safeInline) headers.set("Content-Disposition", "attachment");
   headers.set("Accept-Ranges", "bytes");
   headers.set("Cache-Control", "no-store");
   headers.set("X-Stream-Worker", String(STREAM_VERSION));

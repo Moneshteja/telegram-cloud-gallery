@@ -151,17 +151,20 @@ function originAllowed(request, env) {
     return false;
   }
   // Host, not the full URL: a reverse proxy can end HTTPS before the Worker and change the scheme.
-  const hostHeaders = [request.headers.get("Host"), request.headers.get("X-Forwarded-Host")];
-  for (const raw of hostHeaders) {
-    if (!raw) continue;
-    const host = raw.split(",")[0].trim().toLowerCase();
-    if (host && host === originHost) return true;
-  }
+  // Only check X-Forwarded-Host on private hosts (local dev/preview proxies) so untrusted headers
+  // cannot bypass the origin check on public deployments.
   let urlHost = "";
   try {
     urlHost = new URL(request.url).host.toLowerCase();
   } catch {
     /* ignore */
+  }
+  const hostHeaders = [request.headers.get("Host")];
+  if (urlHost && isPrivateHost(urlHost)) hostHeaders.push(request.headers.get("X-Forwarded-Host"));
+  for (const raw of hostHeaders) {
+    if (!raw) continue;
+    const host = raw.split(",")[0].trim().toLowerCase();
+    if (host && host === originHost) return true;
   }
   if (urlHost === originHost) return true;
   // The local preview proxy sends an HTTP request to a private address and keeps the public
@@ -271,8 +274,9 @@ function sessionKeyMaterial(cfg) {
 
 async function signSession(cfg, sub = "owner", role = "owner") {
   const now = Math.floor(Date.now() / 1000);
+  const jti = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
   const payload = b64urlEncodeText(
-    JSON.stringify({ sub, role, iat: now, exp: now + SESSION_DAYS * 24 * 60 * 60 }),
+    JSON.stringify({ sub, role, jti, iat: now, exp: now + SESSION_DAYS * 24 * 60 * 60 }),
   );
   const sig = await hmacB64url(payload, sessionKeyMaterial(cfg));
   return `${payload}.${sig}`;
@@ -336,6 +340,64 @@ async function verifyPassword(password, saltB64, hashB64) {
   }
 }
 
+const REVOKED_TOKENS_KEY = "revoked_tokens";
+const MAX_REVOKED_TOKENS = 500;
+
+async function tokenHash(token) {
+  return bytesToB64url(await sha256Bytes(String(token)));
+}
+
+async function loadRevokedTokens(env) {
+  try {
+    const raw = await getSetting(env, REVOKED_TOKENS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function revokeToken(env, token) {
+  if (!token) return;
+  try {
+    const cfg = authConfig(env);
+    const parts = String(token).split(".");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return;
+    const expected = await hmacB64url(parts[0], sessionKeyMaterial(cfg));
+    if (!(await safeEqual(parts[1], expected))) return;
+    const payload = JSON.parse(b64urlDecodeText(parts[0]));
+    const now = Math.floor(Date.now() / 1000);
+    if (!payload || typeof payload.exp !== "number" || payload.exp <= now) return;
+    const h = await tokenHash(token);
+    const map = await loadRevokedTokens(env);
+    const pruned = {};
+    for (const [k, exp] of Object.entries(map)) {
+      if (k !== "__proto__" && k !== "constructor" && k !== "prototype" && typeof exp === "number" && exp > now) {
+        pruned[k] = exp;
+      }
+    }
+    pruned[h] = payload.exp;
+    const keys = Object.keys(pruned);
+    if (keys.length > MAX_REVOKED_TOKENS) {
+      keys.sort((a, b) => pruned[a] - pruned[b]);
+      for (const k of keys.slice(0, keys.length - MAX_REVOKED_TOKENS)) delete pruned[k];
+    }
+    await setSetting(env, REVOKED_TOKENS_KEY, JSON.stringify(pruned));
+  } catch {
+    /* logout must still clear the cookie even if revocation storage fails */
+  }
+}
+
+async function isTokenRevoked(env, token) {
+  const map = await loadRevokedTokens(env);
+  const h = await tokenHash(token);
+  if (!Object.prototype.hasOwnProperty.call(map, h)) return false;
+  const exp = map[h];
+  const now = Math.floor(Date.now() / 1000);
+  return typeof exp === "number" && exp > now;
+}
+
 async function sessionFromToken(token, env) {
   if (!token) return null;
   try {
@@ -347,6 +409,7 @@ async function sessionFromToken(token, env) {
     const payload = JSON.parse(b64urlDecodeText(parts[0]));
     const now = Math.floor(Date.now() / 1000);
     if (!payload || typeof payload.exp !== "number" || payload.exp <= now) return null;
+    if (await isTokenRevoked(env, token)) return null;
     if (payload.sub === "owner" || payload.sub === cfg.username) {
       return { username: cfg.username, role: "owner" };
     }
@@ -683,8 +746,12 @@ async function handleRegister(request, env) {
   );
 }
 
-function handleLogout(request, env) {
+async function handleLogout(request, env) {
   if (!originAllowed(request, env)) return json({ error: "This request is not allowed.", code: "BAD_ORIGIN" }, 403);
+  const bearer = bearerToken(request);
+  const cookieTok = readCookie(request, SESSION_COOKIE);
+  if (bearer) await revokeToken(env, bearer);
+  if (cookieTok && cookieTok !== bearer) await revokeToken(env, cookieTok);
   return json({ ok: true }, 200, { "Set-Cookie": sessionCookie(request, "", 0) });
 }
 
@@ -775,6 +842,13 @@ async function handleUserDelete(request, env, path) {
   }
   users.splice(idx, 1);
   await saveUsers(env, users);
+  // Remove the deleted user's synced Telegram accounts and playback positions so
+  // a later account registering the same username can never inherit them.
+  const delName = String(target.username || "");
+  if (delName) {
+    await deleteSetting(env, tgSettingKey({ username: delName }));
+    await deleteSetting(env, posSettingKey({ username: delName }));
+  }
   return json({ ok: true });
 }
 
@@ -872,6 +946,11 @@ async function setSetting(env, key, value) {
     .run();
 }
 
+async function deleteSetting(env, key) {
+  await ensureSchema(env);
+  await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
+}
+
 /* ------------------------------ fetch entry ------------------------------ */
 
 export default {
@@ -881,7 +960,7 @@ export default {
     const cors = path.startsWith("/api/") ? corsHeaders(request, env) : {};
 
     if (path.startsWith("/api/") && request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: cors });
+      return withSecurityHeaders(new Response(null, { status: 204, headers: cors }));
     }
 
     try {

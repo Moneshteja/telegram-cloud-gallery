@@ -21,7 +21,15 @@ export const BOT_PART_SIZE = 19 * 1024 * 1024;
 export const ACCOUNT_PART_SIZE = 1900 * 1024 * 1024;
 
 export function newSplitGroup(): string {
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    const bytes = new Uint8Array(6);
+    crypto.getRandomValues(bytes);
+    let rand = "";
+    for (let i = 0; i < bytes.length; i += 1) rand += bytes[i].toString(36).padStart(2, "0");
+    return `${Date.now().toString(36)}${rand.slice(0, 8)}`;
+  } catch {
+    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  }
 }
 
 function cleanName(name: string): string {

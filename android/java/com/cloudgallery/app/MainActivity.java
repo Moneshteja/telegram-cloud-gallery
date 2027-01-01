@@ -94,7 +94,9 @@ public class MainActivity extends Activity {
             "function b64(u8){var s='',CH=0x8000;for(var i=0;i<u8.length;i+=CH){s+=String.fromCharCode.apply(null,u8.subarray(i,i+CH));}return btoa(s);}" +
             "async function save(a){var G=window.AndroidGallery;var href=a.href||a.getAttribute('href');if(!G||!href)return;" +
             "var name=a.getAttribute('download')||'gallery-file';var id=null;" +
-            "try{var res=await fetch(href,{credentials:'include'});if(!res.ok)throw new Error('HTTP '+res.status);" +
+            "try{var u=new URL(href,location.href);if(u.protocol!=='https:'&&u.protocol!=='http:'&&u.protocol!=='blob:'&&u.protocol!=='data:')throw new Error('scheme');" +
+            "var creds=(u.origin===location.origin)?'include':'omit';" +
+            "var res=await fetch(u.href,{credentials:creds});if(!res.ok)throw new Error('HTTP '+res.status);" +
             "var type=(res.headers.get('content-type')||'').split(';')[0];id=G.beginSave(name,type);if(id.indexOf('ERR:')===0){id=null;throw new Error('save');}" +
             "if(res.body&&res.body.getReader){var reader=res.body.getReader();for(;;){var r=await reader.read();if(r.done)break;if(r.value&&r.value.length){var w=G.writeChunk(id,b64(r.value));if(w)throw new Error(w);}}}" +
             "else{var buf=new Uint8Array(await res.arrayBuffer());var w2=G.writeChunk(id,b64(buf));if(w2)throw new Error(w2);}" +
@@ -672,9 +674,20 @@ public class MainActivity extends Activity {
             saveFolders(new JSONArray());
         }
 
+        private boolean isApprovedFolder(String id) {
+            if (id == null || id.isEmpty()) return false;
+            JSONArray arr = loadFolders();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null && id.equals(o.optString("id"))) return true;
+            }
+            return false;
+        }
+
         @JavascriptInterface
         public String listBackupFolderFiles(String id) {
             JSONArray out = new JSONArray();
+            if (!isApprovedFolder(id)) return out.toString();
             try {
                 Uri treeUri = Uri.parse(id);
                 String rootDoc = DocumentsContract.getTreeDocumentId(treeUri);
@@ -687,6 +700,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String beginBackupRead(String folderId, String docId) {
+            if (!isApprovedFolder(folderId)) return "ERR:Folder is not approved.";
             try {
                 Uri treeUri = Uri.parse(folderId);
                 Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
@@ -744,6 +758,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String deleteBackupFile(String folderId, String docId) {
+            if (!isApprovedFolder(folderId)) return "Folder is not approved.";
             try {
                 Uri treeUri = Uri.parse(folderId);
                 Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);

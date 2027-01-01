@@ -1,10 +1,18 @@
-// Client-side resume journal for backup uploads.
-// Stored in localStorage of this browser only. Records are removed when a file finishes.
-// Keys are file signatures (name|size|lastModified or Android sig) or picked files.
+// Client-side resume journal for ONGOING backup uploads only.
+// - Fast synchronous journal in localStorage (survives instant tab kill / hard refresh).
+// - Mirrored to a tiny IndexedDB database (cg-ongoing-uploads) as a backup store.
+// - Zero raw file bytes are ever stored here (only metadata + 512 KB part bitset, < 1 KB per file).
+// - Every record is removed immediately when its file finishes; when no uploads remain,
+//   both the localStorage key and IndexedDB records are completely cleared.
 
 const STORAGE_KEY = "backup_progress_v1";
+const LEGACY_UPLOAD_PREFIX = "upload_progress:";
 const MAX_RECORDS = 50;
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+const IDB_NAME = "cg-ongoing-uploads";
+const IDB_VERSION = 1;
+const IDB_STORE = "uploads";
 
 export type ResumeSplit = {
   group: string;
@@ -21,6 +29,8 @@ export type ResumeUpload = {
   partCount: number;
   bits: string; // base64 of a bitset, one bit per uploaded part
   doneCount: number;
+  partIndex?: number; // split part index (0-based) this in-flight upload belongs to
+  dcId?: number;
 };
 
 export type ResumeRecord = {
@@ -29,6 +39,9 @@ export type ResumeRecord = {
   mode: "bot" | "account";
   chatId: string;
   accountId: string | null;
+  fileName?: string;
+  totalSize?: number; // actual total size of the whole file (e.g. 4 GB across split parts)
+  uploadedBytes?: number; // total bytes confirmed uploaded so far across all parts
   split: ResumeSplit | null;
   partsDone: number; // split parts fully sent
   upload: ResumeUpload | null; // in-flight Telegram part upload for the current split part or whole file
@@ -38,13 +51,149 @@ function isSafeKey(key: string): boolean {
   return !!key && key !== "__proto__" && key !== "constructor" && key !== "prototype";
 }
 
+/* ------------------------------ IndexedDB mirror ------------------------------ */
+
+function idbAvailable(): boolean {
+  return typeof indexedDB !== "undefined" && !!indexedDB;
+}
+
+function openUploadDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (!idbAvailable()) return reject(new Error("IndexedDB unavailable"));
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE, { keyPath: "key" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+  });
+}
+
+function idbPut(key: string, rec: ResumeRecord): void {
+  if (!idbAvailable()) return;
+  openUploadDb()
+    .then((db) => {
+      try {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put({ key, record: rec, updatedAt: rec.updatedAt });
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => db.close();
+      } catch {
+        db.close();
+      }
+    })
+    .catch(() => { /* fallback to localStorage only */ });
+}
+
+function idbDelete(key: string): void {
+  if (!idbAvailable()) return;
+  openUploadDb()
+    .then((db) => {
+      try {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        const store = tx.objectStore(IDB_STORE);
+        store.delete(key);
+        const countReq = store.count();
+        tx.oncomplete = () => {
+          const empty = countReq.result === 0;
+          db.close();
+          if (empty) {
+            try { indexedDB.deleteDatabase(IDB_NAME); } catch { /* ignore */ }
+          }
+        };
+        tx.onerror = () => db.close();
+      } catch {
+        db.close();
+      }
+    })
+    .catch(() => { /* ignore */ });
+}
+
+export async function hydrateResumes(): Promise<void> {
+  if (!idbAvailable()) return;
+  try {
+    const db = await openUploadDb();
+    const rows = await new Promise<{ key: string; record: ResumeRecord }[]>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).getAll();
+      req.onsuccess = () => {
+        const list = Array.isArray(req.result) ? req.result : [];
+        db.close();
+        resolve(list as { key: string; record: ResumeRecord }[]);
+      };
+      req.onerror = () => {
+        db.close();
+        reject(req.error);
+      };
+    });
+    if (!rows.length) return;
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    const target: Record<string, any> = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    let changed = false;
+    const now = Date.now();
+    for (const row of rows) {
+      if (!row || !isSafeKey(row.key) || !row.record || typeof row.record !== "object") continue;
+      if (typeof row.record.updatedAt !== "number" || now - row.record.updatedAt > MAX_AGE_MS) {
+        idbDelete(row.key);
+        continue;
+      }
+      const existing = Object.prototype.hasOwnProperty.call(target, row.key) ? target[row.key] : null;
+      if (!existing || (existing.updatedAt || 0) < row.record.updatedAt) {
+        target[row.key] = row.record;
+        changed = true;
+      }
+    }
+    if (changed) {
+      prune(target);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(target));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/* ------------------------------ localStorage journal ------------------------------ */
+
+function readMap(): Record<string, any> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveMap(map: Record<string, any>): void {
+  try {
+    prune(map);
+    if (Object.keys(map).length === 0) {
+      localStorage.removeItem(STORAGE_KEY);
+    } else {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+function clearLegacyKey(key: string): void {
+  try {
+    localStorage.removeItem(LEGACY_UPLOAD_PREFIX + key);
+  } catch {
+    /* ignore */
+  }
+}
+
 export function readResume(key: string): ResumeRecord | null {
   try {
     if (!isSafeKey(key)) return null;
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const parsed = readMap();
     if (!Object.prototype.hasOwnProperty.call(parsed, key)) return null;
     const rec = parsed[key];
     if (!rec || typeof rec !== "object") return null;
@@ -57,12 +206,12 @@ export function readResume(key: string): ResumeRecord | null {
 export function writeResume(key: string, rec: ResumeRecord): void {
   try {
     if (!isSafeKey(key)) return;
-    const raw = localStorage.getItem(STORAGE_KEY);
-    const map: any = raw ? JSON.parse(raw) : {};
-    const target: Record<string, any> = (map && typeof map === "object" && !Array.isArray(map)) ? map : {};
-    target[key] = { ...rec, version: 1, updatedAt: Date.now() };
-    prune(target);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(target));
+    const target = readMap();
+    const saved: ResumeRecord = { ...rec, version: 1, updatedAt: Date.now() };
+    saved.uploadedBytes = computeUploadedBytes(saved);
+    target[key] = saved;
+    saveMap(target);
+    idbPut(key, saved);
   } catch {
     /* ignore */
   }
@@ -71,16 +220,49 @@ export function writeResume(key: string, rec: ResumeRecord): void {
 export function clearResume(key: string): void {
   try {
     if (!isSafeKey(key)) return;
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-    if (!Object.prototype.hasOwnProperty.call(parsed, key)) return;
-    delete parsed[key];
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+    const parsed = readMap();
+    if (Object.prototype.hasOwnProperty.call(parsed, key)) {
+      delete parsed[key];
+      saveMap(parsed);
+    }
+    clearLegacyKey(key);
+    idbDelete(key);
   } catch {
     /* ignore */
   }
+}
+
+export function listResumes(): { key: string; record: ResumeRecord }[] {
+  try {
+    const map = readMap();
+    const before = Object.keys(map).length;
+    prune(map);
+    const keys = Object.keys(map);
+    if (keys.length !== before) saveMap(map);
+    return keys
+      .filter((k) => isSafeKey(k) && map[k] && typeof map[k] === "object")
+      .map((k) => ({ key: k, record: map[k] as ResumeRecord }))
+      .sort((a, b) => (b.record.updatedAt || 0) - (a.record.updatedAt || 0));
+  } catch {
+    return [];
+  }
+}
+
+export function computeUploadedBytes(rec: ResumeRecord): number {
+  const total = rec.split?.totalSize || rec.totalSize || 0;
+  let bytes = 0;
+  if (rec.split && rec.partsDone > 0) {
+    bytes += Math.min(total || Infinity, rec.partsDone * rec.split.partSize);
+  }
+  if (rec.upload && rec.upload.partCount > 0 && rec.upload.partSize > 0) {
+    const partTotal = rec.split
+      ? Math.max(0, Math.min(rec.split.partSize, rec.split.totalSize - (rec.partsDone || 0) * rec.split.partSize))
+      : (rec.totalSize || rec.upload.partCount * rec.upload.partSize);
+    const bits = base64ToBits(rec.upload.bits, rec.upload.partCount);
+    bytes += doneBytesFor(bits, rec.upload.partCount, rec.upload.partSize, partTotal);
+  }
+  if (total > 0) return Math.min(total, Math.max(0, bytes));
+  return Math.max(0, bytes);
 }
 
 export function matchesResume(rec: ResumeRecord, mode: "bot" | "account", chatId: string, accountId?: string | null): boolean {
@@ -98,15 +280,21 @@ function prune(map: Record<string, any>): void {
     const now = Date.now();
     for (const k of Object.keys(map)) {
       const rec = map[k];
-      if (!rec || typeof rec !== "object" || typeof rec.updatedAt !== "number" || now - rec.updatedAt > MAX_AGE_MS) {
+      if (!isSafeKey(k) || !rec || typeof rec !== "object" || typeof rec.updatedAt !== "number" || now - rec.updatedAt > MAX_AGE_MS) {
         delete map[k];
+        idbDelete(k);
+        clearLegacyKey(k);
       }
     }
     const keys = Object.keys(map);
     if (keys.length <= MAX_RECORDS) return;
     const sorted = keys.sort((a, b) => (map[a]?.updatedAt || 0) - (map[b]?.updatedAt || 0));
     const toRemove = sorted.slice(0, sorted.length - MAX_RECORDS);
-    for (const k of toRemove) delete map[k];
+    for (const k of toRemove) {
+      delete map[k];
+      idbDelete(k);
+      clearLegacyKey(k);
+    }
   } catch {
     /* ignore */
   }

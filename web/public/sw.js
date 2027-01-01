@@ -31,6 +31,24 @@ self.addEventListener("message", (event) => {
   }
 });
 
+// Tapping a backup notification in Android Chrome focuses the existing tab or opens Backup.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetPath = (event.notification.data && event.notification.data.url) || "./?view=backup";
+  const targetUrl = new URL(targetPath, self.registration.scope).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if (client.url.startsWith(self.registration.scope) && "focus" in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+      return undefined;
+    }),
+  );
+});
+
 function parseRange(header, total) {
   const whole = { isRange: false, start: 0, end: total > 0 ? total - 1 : -1 };
   if (!header || header.includes(",")) return whole;

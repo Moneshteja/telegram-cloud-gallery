@@ -605,24 +605,36 @@ export async function sendBackupFile(token: string, chatId: string, file: File, 
   const displayName = (caption && caption.trim()) || file.name || "file";
   const mime = file.type || guessMimeFromName(displayName);
   const count = Math.ceil(total / BOT_PART_SIZE);
-  let group: string;
   const savedSplit = rec && rec.split;
-  if (savedSplit && savedSplit.count === count && savedSplit.totalSize === total && savedSplit.partSize === BOT_PART_SIZE && savedSplit.name === displayName && savedSplit.mime === mime) {
-    group = savedSplit.group;
+  if (
+    rec &&
+    savedSplit &&
+    savedSplit.count === count &&
+    savedSplit.totalSize === total &&
+    savedSplit.partSize === BOT_PART_SIZE &&
+    savedSplit.name === displayName &&
+    savedSplit.mime === mime
+  ) {
+    rec.fileName = displayName;
+    rec.totalSize = total;
   } else {
-    group = newSplitGroup();
-    rec = { version: 1, updatedAt: Date.now(), mode: "bot", chatId, accountId: null, split: { group, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName }, partsDone: 0, upload: null };
+    const group = newSplitGroup();
+    rec = {
+      version: 1,
+      updatedAt: Date.now(),
+      mode: "bot",
+      chatId,
+      accountId: null,
+      fileName: displayName,
+      totalSize: total,
+      uploadedBytes: 0,
+      split: { group, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName },
+      partsDone: 0,
+      upload: null,
+    };
     if (rKey) backupResume.writeResume(rKey, rec);
   }
-  if (!rec) {
-    rec = { version: 1, updatedAt: Date.now(), mode: "bot", chatId, accountId: null, split: { group, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName }, partsDone: 0, upload: null };
-    if (rKey) backupResume.writeResume(rKey, rec);
-  }
-  if (!rec.split) {
-    rec.split = { group, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName };
-    if (rKey) backupResume.writeResume(rKey, rec);
-  }
-  group = rec.split.group;
+  const group = rec.split!.group;
   const startPart = Math.max(0, Math.min(count, rec.partsDone || 0));
   for (let i = startPart; i < count; i += 1) {
     if (signal?.aborted) return { ok: false, error: "Cancelled." };
@@ -633,10 +645,8 @@ export async function sendBackupFile(token: string, chatId: string, file: File, 
     const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName });
     const res = await sendBotPart(token, chatId, part, partName, marker, (loaded) => onProgress?.(start + loaded, total), false, signal);
     if (!res.ok) return { ok: false, error: signal?.aborted ? "Cancelled." : `Part ${i + 1} of ${count}: ${res.error}` };
-    if (rec) {
-      rec.partsDone = i + 1;
-      if (rKey) backupResume.writeResume(rKey, rec);
-    }
+    rec.partsDone = i + 1;
+    if (rKey) backupResume.writeResume(rKey, rec);
     onProgress?.(end, total);
   }
   if (rKey) backupResume.clearResume(rKey);

@@ -6,7 +6,16 @@ import { backend } from "../backend";
 import { sendBackupFile } from "../account";
 import * as localBot from "../localBot";
 import { isBackupDue, localDayKey } from "../backupSchedule";
+import * as backupResume from "../backupResume";
+import * as backupNotify from "../backupNotify";
 import type { ChatInfo, StatusResponse } from "../types";
+
+function formatBytesShort(bytes: number): string {
+  const b = Math.max(0, Number(bytes) || 0);
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  const mb = b / (1024 * 1024);
+  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
+}
 
 type BotStatus = { connected: boolean; user: { id: string; name: string; username: string | null } | null; chat: { id: string; title: string } | null; stale: boolean };
 
@@ -296,9 +305,13 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [androidFolders, setAndroidFolders] = useState<AndroidFolder[]>([]);
 
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
+  const progressRef = useRef<{ done: number; total: number; current: string } | null>(null);
+  progressRef.current = progress;
   // Progress of the one file that is being sent now: bytes sent and total bytes.
   const [fileProgress, setFileProgress] = useState<{ name: string; loaded: number; total: number } | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [unfinishedResumes, setUnfinishedResumes] = useState<{ key: string; record: backupResume.ResumeRecord }[]>([]);
+  const [webNotifPerm, setWebNotifPerm] = useState<string>(() => backupNotify.getWebNotifyPermission());
   // Aborts only the file that is being sent now.
   const cancelRef = useRef<AbortController | null>(null);
   const progressEmitRef = useRef(0);
@@ -307,11 +320,31 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     if (!force && now - progressEmitRef.current < 120) return;
     progressEmitRef.current = now;
     setFileProgress({ name, loaded, total });
+    if (!getAndroidBridge()) {
+      const p = progressRef.current;
+      backupNotify.showBackupProgressNotification(p?.done || 0, p?.total || 1, name, loaded, total, force);
+    }
   }
   const [results, setResults] = useState<UploadResult[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+
+  const refreshResumes = useCallback(() => {
+    setUnfinishedResumes(backupResume.listResumes());
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    backupResume.hydrateResumes().finally(() => {
+      if (active) setUnfinishedResumes(backupResume.listResumes());
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!busy) refreshResumes();
+  }, [busy, refreshResumes]);
 
   // While a backup runs, warn before the tab closes, show progress in the tab
   // title, and keep the screen awake.
@@ -339,12 +372,18 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }, [busy, fileProgress, progress]);
 
+  // Keep the screen awake (re-acquiring after tab switches) and hold a Web Lock
+  // while uploads are running so mobile Chrome avoids discarding the tab.
   useEffect(() => {
     if (!busy) return;
     let sentinel: any = null;
     let cancelled = false;
+    let releaseLock: (() => void) | null = null;
     const nav = navigator as any;
-    if (nav && nav.wakeLock && typeof nav.wakeLock.request === "function") {
+
+    const requestWake = () => {
+      if (cancelled || document.visibilityState !== "visible") return;
+      if (!nav?.wakeLock || typeof nav.wakeLock.request !== "function") return;
       nav.wakeLock
         .request("screen")
         .then((s: any) => {
@@ -354,13 +393,28 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             sentinel = s;
           }
         })
-        .catch(() => {
-          /* wake lock not available */
-        });
+        .catch(() => { /* wake lock unavailable */ });
+    };
+
+    requestWake();
+    document.addEventListener("visibilitychange", requestWake);
+
+    if (nav?.locks && typeof nav.locks.request === "function") {
+      try {
+        void nav.locks.request("cg-backup-running", () => new Promise<void>((resolve) => {
+          if (cancelled) { resolve(); return; }
+          releaseLock = resolve;
+        })).catch(() => { /* Web Locks unavailable */ });
+      } catch {
+        /* ignore */
+      }
     }
+
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", requestWake);
       try { sentinel?.release(); } catch { /* ignore */ }
+      try { releaseLock?.(); } catch { /* ignore */ }
     };
   }, [busy]);
 
@@ -1227,6 +1281,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       if (_b && typeof _b.showBackupResult === "function") {
         const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
         _b.showBackupResult(out.length - failed, failed, failedNames);
+      } else {
+        const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
+        backupNotify.showBackupResultNotification(out.length - failed, failed, failedNames);
       }
       if (_b && typeof _b.backupCompleted === "function") _b.backupCompleted();
       const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
@@ -1255,7 +1312,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setMessage("No new files to back up. Everything selected was already sent.");
       return true;
     }
-    const okToSend = window.confirm(`Send ${toSend.length} new files? Files cannot be deleted automatically in this browser.`);
+    const resumeCount = toSend.filter((f) => !!backupResume.readResume(fileSignature(f))).length;
+    const resumeNote = resumeCount > 0 ? ` (${resumeCount} will resume from saved progress)` : "";
+    const okToSend = window.confirm(`Send ${toSend.length} new files${resumeNote}? Files cannot be deleted automatically in this browser.`);
     if (!okToSend) {
       setMessage("Backup cancelled.");
       return true;
@@ -1292,6 +1351,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setFileProgress(null);
     setResults(out);
     const failed = out.filter((r) => !r.ok).length;
+    if (!getAndroidBridge()) {
+      const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
+      backupNotify.showBackupResultNotification(out.length - failed, failed, failedNames);
+    }
     setMessage(
       failed
         ? `${out.length - failed} of ${out.length} files sent. ${failed} failed.`
@@ -1538,6 +1601,79 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         {error ? <div className="error-box">{error}</div> : null}
         {message ? <div className="empty-state" style={{ padding: 12 }}>{message}</div> : null}
         {mode === "bot" && botStatus?.stale ? <div className="error-box">The saved bot token could not be read. Connect the bot again.</div> : null}
+
+        {unfinishedResumes.length > 0 ? (
+          <section className="card" style={{ margin: 16, padding: 16 }}>
+            <h3>Unfinished uploads ({unfinishedResumes.length})</h3>
+            <p style={{ fontSize: 13, marginBottom: 8 }}>
+              These uploads stopped before finishing. Select the same file again to continue from where it stopped. Progress is cleared automatically once the file finishes.
+            </p>
+            <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
+              {unfinishedResumes.map(({ key, record }) => {
+                const name = record.fileName || record.split?.name || key.split("|")[0] || "file";
+                const totalBytes = record.split?.totalSize || record.totalSize || 0;
+                const doneBytes = backupResume.computeUploadedBytes(record);
+                const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 0;
+                const partText = record.split ? ` · Part ${Math.min(record.split.count, (record.partsDone || 0) + 1)} of ${record.split.count}` : "";
+                return (
+                  <li key={key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 0", borderTop: "1px solid var(--border, #e5e7eb)" }}>
+                    <div style={{ minWidth: 0, fontSize: 13 }}>
+                      <div style={{ fontWeight: 600, wordBreak: "break-all" }}>{name}</div>
+                      <div style={{ opacity: 0.8 }}>
+                        {totalBytes > 0 ? `${formatBytesShort(doneBytes)} / ${formatBytesShort(totalBytes)} (${pct}%)` : "In progress"}
+                        {partText}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={busy}
+                      onClick={() => {
+                        backupResume.clearResume(key);
+                        refreshResumes();
+                        setMessage(`Cleared saved progress for ${name}.`);
+                      }}
+                    >
+                      Discard
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ) : null}
+
+        {!getAndroidBridge() && backupNotify.isWebNotifySupported() ? (
+          <section className="card" style={{ margin: 16, padding: 16 }}>
+            <h3>Phone notifications</h3>
+            {webNotifPerm === "granted" ? (
+              <p style={{ fontSize: 13, margin: 0 }}>
+                Enabled. Backup progress and completion show in your phone notification bar.
+                If Android pauses this tab while you switch apps, re-select the same file to resume from where it stopped.
+              </p>
+            ) : webNotifPerm === "denied" ? (
+              <p style={{ fontSize: 13, margin: 0 }}>
+                Notifications are blocked in your browser settings. Allow notifications for this site to see backup progress in your phone notification bar.
+              </p>
+            ) : (
+              <div>
+                <p style={{ fontSize: 13, marginBottom: 8 }}>
+                  Turn on notifications to see backup progress and completion directly in your phone notification bar while uploading.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={async () => {
+                    const perm = await backupNotify.requestWebNotifyPermission();
+                    setWebNotifPerm(perm);
+                  }}
+                >
+                  Enable phone notifications
+                </button>
+              </div>
+            )}
+          </section>
+        ) : null}
 
         <section className="card" style={{ margin: 16, padding: 16 }}>
           <h3>Backup mode</h3>

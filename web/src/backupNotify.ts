@@ -111,6 +111,16 @@ export async function showTestNotification(): Promise<{ ok: boolean; error: stri
   } as NotificationOptions);
 }
 
+export function showReminderNotification(message: string): void {
+  if (getWebNotifyPermission() !== "granted") return;
+  void showSwNotification("Daily backup is ready", {
+    body: message,
+    silent: false,
+    renotify: true,
+    requireInteraction: false,
+  } as NotificationOptions);
+}
+
 export function resetProgressNotification(): void {
   lastNotifyAt = 0;
   lastNotifyPct = -1;

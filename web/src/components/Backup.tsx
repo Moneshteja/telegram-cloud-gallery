@@ -760,25 +760,40 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     };
   }, []);
 
+  const permMode: "read" | "readwrite" = backupAction === "delete" ? "readwrite" : "read";
+  const [autoNeedsPerm, setAutoNeedsPerm] = useState(false);
+
+  const refreshFsPermissions = useCallback(async (handles: any[] = folderHandles, modeToCheck: "read" | "readwrite" = permMode) => {
+    const perms = await Promise.all(
+      handles.map(async (h) => {
+        try {
+          const p = await h.queryPermission({ mode: modeToCheck });
+          return p || "prompt";
+        } catch {
+          return "prompt";
+        }
+      }),
+    );
+    setPermissions(perms);
+    return perms;
+  }, [folderHandles, permMode]);
+
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const perms = await Promise.all(
-        folderHandles.map(async (h) => {
-          try {
-            const p = await h.queryPermission({ mode: "readwrite" });
-            return p || "prompt";
-          } catch {
-            return "prompt";
-          }
-        }),
-      );
-      if (!cancelled) setPermissions(perms);
-    })();
-    return () => {
-      cancelled = true;
+    if (!folderHandles.length) {
+      setPermissions([]);
+      return;
+    }
+    void refreshFsPermissions(folderHandles, permMode);
+    const onFocus = () => {
+      if (document.visibilityState === "visible") void refreshFsPermissions(folderHandles, permMode);
     };
-  }, [folderHandles]);
+    document.addEventListener("visibilitychange", onFocus);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onFocus);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [folderHandles, permMode, refreshFsPermissions]);
 
   // Default active account
   useEffect(() => {
@@ -951,7 +966,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       return;
     }
     try {
-      const handle = await (window as any).showDirectoryPicker({ mode: "readwrite" });
+      const handle = await (window as any).showDirectoryPicker({ mode: permMode });
       const newList = [...folderHandles, handle];
       await saveFolderHandles(newList);
       setFolderHandles(newList);
@@ -967,7 +982,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     const handle = folderHandles[index];
     if (!handle) return;
     try {
-      const perm = await handle.requestPermission({ mode: "readwrite" });
+      const perm = await handle.requestPermission({ mode: permMode });
       setPermissions((prev) => {
         const next = [...prev];
         while (next.length < folderHandles.length) next.push("prompt");
@@ -1240,13 +1255,13 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         for (const { handle, index: i } of enabledFsFolders) {
           let perm = "prompt";
           try {
-            perm = await handle.queryPermission({ mode: "readwrite" });
+            perm = await handle.queryPermission({ mode: permMode });
           } catch {
             perm = "prompt";
           }
           if (perm !== "granted") {
             try {
-              perm = await handle.requestPermission({ mode: "readwrite" });
+              perm = await handle.requestPermission({ mode: permMode });
             } catch {
               perm = "prompt";
             }
@@ -1255,13 +1270,15 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         }
         setPermissions(nextPerms);
         effectivePerms = nextPerms;
+        setAutoNeedsPerm(false);
       } else {
         effectivePerms = await Promise.all(
-          folderHandles.map(async (h, i) => {
-            try { return permissions[i] || (await h.queryPermission({ mode: "readwrite" })); }
+          folderHandles.map(async (h) => {
+            try { return (await h.queryPermission({ mode: permMode })) || "prompt"; }
             catch { return "prompt"; }
           }),
         );
+        setPermissions(effectivePerms);
       }
       const sent = loadSent();
       const allEntries: Array<FileEntry & { key: string }> = [];
@@ -1447,11 +1464,34 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       } catch {
         /* ignore */
       }
-      if (!isBackupDue(now, autoTime, lastRun, lastAttempt)) { notifyAndroidBackupIdle(); return; }
-      const allGrantedNow = useAndroidFolders
-        ? enabledAndroidFolders.length > 0
-        : enabledFsFolders.length > 0 && enabledFsFolders.every(({ index }) => permissions[index] === "granted");
-      if (!allGrantedNow) { notifyAndroidBackupIdle(); return; }
+      if (!isBackupDue(now, autoTime, lastRun, lastAttempt)) {
+        setAutoNeedsPerm(false);
+        notifyAndroidBackupIdle();
+        return;
+      }
+      let allGrantedNow = false;
+      if (useAndroidFolders) {
+        allGrantedNow = enabledAndroidFolders.length > 0;
+      } else if (enabledFsFolders.length > 0) {
+        const livePerms = await refreshFsPermissions(folderHandles, permMode);
+        allGrantedNow = enabledFsFolders.every(({ index }) => livePerms[index] === "granted");
+      }
+      if (!allGrantedNow) {
+        setAutoNeedsPerm(true);
+        if (!getAndroidBridge()) {
+          try {
+            if (localStorage.getItem("backup_perm_notified") !== today) {
+              localStorage.setItem("backup_perm_notified", today);
+              backupNotify.showReminderNotification("Tap to allow folder access and start today's backup.");
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        notifyAndroidBackupIdle();
+        return;
+      }
+      setAutoNeedsPerm(false);
       try {
         localStorage.setItem("backup_last_attempt", today);
       } catch {
@@ -1480,7 +1520,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [autoEnabled, autoTime, autoStartPending, folderHandles, permissions, androidFolders, folderEnabled, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
+  }, [autoEnabled, autoTime, autoStartPending, folderHandles, permMode, refreshFsPermissions, androidFolders, folderEnabled, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
 
   // Tapping the daily reminder opens the page with ?view=backup&autostart=1.
   // Run today's backup as soon as the page and its data are ready.
@@ -2022,6 +2062,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                 <p style={{ marginTop: 8 }}>No folders selected yet.</p>
               )}
 
+              {autoNeedsPerm ? (
+                <div className="empty-state" style={{ padding: 10, marginTop: 10, textAlign: "left" }}>
+                  <strong>Daily backup is waiting for folder permission.</strong> Tap <strong>Back up now</strong> below to allow access and start today&apos;s backup.
+                </div>
+              ) : null}
+
               <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
                 <button
                   type="button"
@@ -2030,7 +2076,6 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   disabled={
                     busy ||
                     !hasAnyFolder ||
-                    !hasGrantedFolder ||
                     missingFolderChat ||
                     (mode === "bot" ? !botConnected : !accountConnected)
                   }
@@ -2044,6 +2089,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                   Clear sent list
                 </button>
               </div>
+              <p style={{ fontSize: 12, opacity: 0.78, marginTop: 8, marginBottom: 0 }}>
+                In Chrome/Edge desktop, choose <strong>Allow on every visit</strong> when prompted (works best when installed via <strong>Add to Home screen / Install app</strong>) so automatic backups run without re-asking. Selecting <strong>Only backup</strong> requests read-only access. On Android, only the native Android APK can keep folder access permanently across restarts.
+              </p>
             </>
           ) : (
             <p>This browser does not support folder access or deleting files. You can still select files below; they will be sent but not deleted.</p>

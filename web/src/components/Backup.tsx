@@ -8,6 +8,7 @@ import * as localBot from "../localBot";
 import { isBackupDue, localDayKey } from "../backupSchedule";
 import * as backupResume from "../backupResume";
 import * as backupNotify from "../backupNotify";
+import * as bgKeepAlive from "../backgroundKeepAlive";
 import type { ChatInfo, StatusResponse } from "../types";
 
 function formatBytesShort(bytes: number): string {
@@ -312,6 +313,33 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [cancelling, setCancelling] = useState(false);
   const [unfinishedResumes, setUnfinishedResumes] = useState<{ key: string; record: backupResume.ResumeRecord }[]>([]);
   const [webNotifPerm, setWebNotifPerm] = useState<string>(() => backupNotify.getWebNotifyPermission());
+  const [notifTestMsg, setNotifTestMsg] = useState<string | null>(null);
+  const [keepAliveEnabled, setKeepAliveEnabled] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return localStorage.getItem("backup_keep_alive") === "1";
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (keepAliveEnabled) localStorage.setItem("backup_keep_alive", "1");
+      else localStorage.removeItem("backup_keep_alive");
+    } catch {
+      /* ignore */
+    }
+  }, [keepAliveEnabled]);
+  useEffect(() => {
+    if (getAndroidBridge() || !backupNotify.isWebNotifySupported()) return;
+    const syncPerm = () => setWebNotifPerm(backupNotify.getWebNotifyPermission());
+    document.addEventListener("visibilitychange", syncPerm);
+    window.addEventListener("focus", syncPerm);
+    return () => {
+      document.removeEventListener("visibilitychange", syncPerm);
+      window.removeEventListener("focus", syncPerm);
+    };
+  }, []);
   // Aborts only the file that is being sent now.
   const cancelRef = useRef<AbortController | null>(null);
   const progressEmitRef = useRef(0);
@@ -323,12 +351,26 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     if (!getAndroidBridge()) {
       const p = progressRef.current;
       backupNotify.showBackupProgressNotification(p?.done || 0, p?.total || 1, name, loaded, total, force);
+      if (keepAliveEnabled) {
+        bgKeepAlive.updateKeepAliveProgress(p?.done || 0, p?.total || 1, name, loaded, total);
+      }
     }
   }
   const [results, setResults] = useState<UploadResult[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (getAndroidBridge()) return;
+    if (busy && keepAliveEnabled) {
+      bgKeepAlive.startBackgroundKeepAlive("Backing up to Telegram");
+    } else if (!busy) {
+      bgKeepAlive.stopBackgroundKeepAlive();
+    }
+  }, [busy, keepAliveEnabled]);
+
+  useEffect(() => () => bgKeepAlive.stopBackgroundKeepAlive(), []);
 
   const refreshResumes = useCallback(() => {
     setUnfinishedResumes(backupResume.listResumes());
@@ -1242,6 +1284,11 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const deleteAfter = deleteAfterBackup();
       const out: UploadResult[] = [];
       setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
+      if (!getAndroidBridge()) {
+        backupNotify.resetProgressNotification();
+        backupNotify.showBackupProgressNotification(0, entries.length, entries[0].file.name, 0, entries[0].file.size, true);
+        if (keepAliveEnabled) bgKeepAlive.startBackgroundKeepAlive(`Backing up (1/${entries.length})`);
+      }
 
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
@@ -1325,6 +1372,11 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setResults([]);
     const out: UploadResult[] = [];
     setProgress({ done: 0, total: toSend.length, current: toSend[0].name });
+    if (!getAndroidBridge()) {
+      backupNotify.resetProgressNotification();
+      backupNotify.showBackupProgressNotification(0, toSend.length, toSend[0].name, 0, toSend[0].size, true);
+      if (keepAliveEnabled) bgKeepAlive.startBackgroundKeepAlive(`Backing up (1/${toSend.length})`);
+    }
     for (let i = 0; i < toSend.length; i += 1) {
       const file = toSend[i];
       setProgress({ done: i, total: toSend.length, current: file.name });
@@ -1643,35 +1695,72 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           </section>
         ) : null}
 
-        {!getAndroidBridge() && backupNotify.isWebNotifySupported() ? (
+        {!getAndroidBridge() ? (
           <section className="card" style={{ margin: 16, padding: 16 }}>
-            <h3>Phone notifications</h3>
-            {webNotifPerm === "granted" ? (
-              <p style={{ fontSize: 13, margin: 0 }}>
-                Enabled. Backup progress and completion show in your phone notification bar.
-                If Android pauses this tab while you switch apps, re-select the same file to resume from where it stopped.
-              </p>
-            ) : webNotifPerm === "denied" ? (
-              <p style={{ fontSize: 13, margin: 0 }}>
-                Notifications are blocked in your browser settings. Allow notifications for this site to see backup progress in your phone notification bar.
-              </p>
-            ) : (
-              <div>
-                <p style={{ fontSize: 13, marginBottom: 8 }}>
-                  Turn on notifications to see backup progress and completion directly in your phone notification bar while uploading.
+            <h3>Phone notifications &amp; background</h3>
+            {backupNotify.isWebNotifySupported() ? (
+              webNotifPerm === "granted" ? (
+                <div style={{ fontSize: 13 }}>
+                  <p style={{ margin: "0 0 8px" }}>
+                    Enabled. Backup start, progress, and completion show in your phone notification bar.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={async () => {
+                      setNotifTestMsg("Sending test notification…");
+                      const res = await backupNotify.showTestNotification();
+                      setNotifTestMsg(res.ok ? "Test notification sent! Check your phone notification bar." : `Failed: ${res.error}`);
+                    }}
+                  >
+                    Send test notification
+                  </button>
+                  {notifTestMsg ? <p style={{ margin: "8px 0 0", opacity: 0.9 }}>{notifTestMsg}</p> : null}
+                </div>
+              ) : webNotifPerm === "denied" ? (
+                <p style={{ fontSize: 13, margin: 0 }}>
+                  Notifications are blocked in Chrome. Tap the lock/site icon next to the address bar → Permissions → Notifications → Allow.
                 </p>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={async () => {
-                    const perm = await backupNotify.requestWebNotifyPermission();
-                    setWebNotifPerm(perm);
-                  }}
-                >
-                  Enable phone notifications
-                </button>
-              </div>
+              ) : (
+                <div style={{ fontSize: 13 }}>
+                  <p style={{ margin: "0 0 8px" }}>
+                    Turn on notifications to see backup progress and completion directly in your phone notification bar.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={async () => {
+                      setNotifTestMsg(null);
+                      const perm = await backupNotify.requestWebNotifyPermission();
+                      setWebNotifPerm(perm);
+                      if (perm === "granted") {
+                        const res = await backupNotify.showTestNotification();
+                        setNotifTestMsg(res.ok ? "Enabled! Test notification sent." : `Permission granted, but failed: ${res.error}`);
+                      }
+                    }}
+                  >
+                    Enable phone notifications
+                  </button>
+                  {notifTestMsg ? <p style={{ margin: "8px 0 0", opacity: 0.9 }}>{notifTestMsg}</p> : null}
+                </div>
+              )
+            ) : (
+              <p style={{ fontSize: 13, margin: 0 }}>This browser does not support web notifications.</p>
             )}
+            <label style={{ display: "flex", alignItems: "flex-start", gap: 8, marginTop: 12, fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={keepAliveEnabled}
+                onChange={(e) => setKeepAliveEnabled(e.target.checked)}
+                style={{ marginTop: 2 }}
+              />
+              <span>
+                <strong>Keep running in background (beta):</strong> uses a silent audio session so Android Chrome keeps this tab active when you switch apps and shows progress on the lock screen. May pause music/video apps while uploading.
+              </span>
+            </label>
+            <p style={{ fontSize: 12, opacity: 0.78, margin: "8px 0 0" }}>
+              Tip for Android: set <strong>Chrome → Battery → Unrestricted</strong> and add this site to your home screen for fewer pauses. If Android still closes the tab, re-select the same file to resume from where it stopped.
+            </p>
           </section>
         ) : null}
 

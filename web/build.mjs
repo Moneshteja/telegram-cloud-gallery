@@ -49,6 +49,9 @@ await build({
 
 cpSync(path.join(root, "web/index.html"), path.join(assetsDir, "index.html"));
 cpSync(path.join(root, "web/public/favicon.svg"), path.join(assetsDir, "favicon.svg"));
+cpSync(path.join(root, "web/public/icon-192.png"), path.join(assetsDir, "icon-192.png"));
+cpSync(path.join(root, "web/public/badge-96.png"), path.join(assetsDir, "badge-96.png"));
+cpSync(path.join(root, "web/public/manifest.webmanifest"), path.join(assetsDir, "manifest.webmanifest"));
 cpSync(path.join(root, "web/public/sw.js"), path.join(assetsDir, "sw.js"));
 cpSync(path.join(root, "web/public/robots.txt"), path.join(assetsDir, "robots.txt"));
 

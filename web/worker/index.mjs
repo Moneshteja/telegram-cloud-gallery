@@ -854,7 +854,16 @@ async function handleUserDelete(request, env, path) {
 
 /* ------------------------------ routing ------------------------------ */
 
-const ASSET_PATHS = new Set(["/app.js", "/app.css", "/favicon.svg", "/robots.txt", "/sw.js"]);
+const ASSET_PATHS = new Set([
+  "/app.js",
+  "/app.css",
+  "/favicon.svg",
+  "/icon-192.png",
+  "/badge-96.png",
+  "/manifest.webmanifest",
+  "/robots.txt",
+  "/sw.js",
+]);
 
 async function serveAsset(request, env) {
   if (!env.ASSETS) return new Response("Not found", { status: 404 });

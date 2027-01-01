@@ -77,6 +77,9 @@ export function updateBackgroundKeepAlive(title: string, subtitle: string): void
   }
 }
 
+let lastMetaAt = 0;
+let lastMetaPct = -1;
+
 export function updateKeepAliveProgress(
   doneFiles: number,
   totalFiles: number,
@@ -87,6 +90,10 @@ export function updateKeepAliveProgress(
   const safeTotal = Math.max(1, Number(total) || 0);
   const safeLoaded = Math.max(0, Math.min(Number(loaded) || 0, safeTotal));
   const pct = Math.round((safeLoaded / safeTotal) * 100);
+  const now = Date.now();
+  if (now - lastMetaAt < 2000 && Math.abs(pct - lastMetaPct) < 5) return;
+  lastMetaAt = now;
+  lastMetaPct = pct;
   const idx = totalFiles > 0 ? Math.min(totalFiles, doneFiles + 1) : 1;
   updateBackgroundKeepAlive(
     `Backing up (${idx}/${Math.max(1, totalFiles)}) · ${pct}%`,
@@ -95,6 +102,8 @@ export function updateKeepAliveProgress(
 }
 
 export function stopBackgroundKeepAlive(): void {
+  lastMetaAt = 0;
+  lastMetaPct = -1;
   try {
     if (audioEl) {
       audioEl.pause();

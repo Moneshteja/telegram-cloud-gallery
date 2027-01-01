@@ -57,9 +57,12 @@ function idbAvailable(): boolean {
   return typeof indexedDB !== "undefined" && !!indexedDB;
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 function openUploadDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (!idbAvailable()) return reject(new Error("IndexedDB unavailable"));
+  if (!idbAvailable()) return Promise.reject(new Error("IndexedDB unavailable"));
+  if (cachedDbPromise) return cachedDbPromise;
+  cachedDbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, IDB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -67,9 +70,20 @@ function openUploadDb(): Promise<IDBDatabase> {
         db.createObjectStore(IDB_STORE, { keyPath: "key" });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try { db.close(); } catch { /* ignore */ }
+        cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      cachedDbPromise = null;
+      reject(req.error || new Error("IndexedDB open failed"));
+    };
   });
+  return cachedDbPromise;
 }
 
 function idbPut(key: string, rec: ResumeRecord): void {
@@ -79,10 +93,8 @@ function idbPut(key: string, rec: ResumeRecord): void {
       try {
         const tx = db.transaction(IDB_STORE, "readwrite");
         tx.objectStore(IDB_STORE).put({ key, record: rec, updatedAt: rec.updatedAt });
-        tx.oncomplete = () => db.close();
-        tx.onerror = () => db.close();
       } catch {
-        db.close();
+        cachedDbPromise = null;
       }
     })
     .catch(() => { /* fallback to localStorage only */ });
@@ -98,15 +110,14 @@ function idbDelete(key: string): void {
         store.delete(key);
         const countReq = store.count();
         tx.oncomplete = () => {
-          const empty = countReq.result === 0;
-          db.close();
-          if (empty) {
+          if (countReq.result === 0) {
+            try { db.close(); } catch { /* ignore */ }
+            cachedDbPromise = null;
             try { indexedDB.deleteDatabase(IDB_NAME); } catch { /* ignore */ }
           }
         };
-        tx.onerror = () => db.close();
       } catch {
-        db.close();
+        cachedDbPromise = null;
       }
     })
     .catch(() => { /* ignore */ });
@@ -121,13 +132,9 @@ export async function hydrateResumes(): Promise<void> {
       const req = tx.objectStore(IDB_STORE).getAll();
       req.onsuccess = () => {
         const list = Array.isArray(req.result) ? req.result : [];
-        db.close();
         resolve(list as { key: string; record: ResumeRecord }[]);
       };
-      req.onerror = () => {
-        db.close();
-        reject(req.error);
-      };
+      req.onerror = () => reject(req.error);
     });
     if (!rows.length) return;
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -203,7 +210,7 @@ export function readResume(key: string): ResumeRecord | null {
   }
 }
 
-export function writeResume(key: string, rec: ResumeRecord): void {
+export function writeResume(key: string, rec: ResumeRecord, syncIdb = true): void {
   try {
     if (!isSafeKey(key)) return;
     const target = readMap();
@@ -211,7 +218,7 @@ export function writeResume(key: string, rec: ResumeRecord): void {
     saved.uploadedBytes = computeUploadedBytes(saved);
     target[key] = saved;
     saveMap(target);
-    idbPut(key, saved);
+    if (syncIdb) idbPut(key, saved);
   } catch {
     /* ignore */
   }
@@ -258,8 +265,12 @@ export function computeUploadedBytes(rec: ResumeRecord): number {
     const partTotal = rec.split
       ? Math.max(0, Math.min(rec.split.partSize, rec.split.totalSize - (rec.partsDone || 0) * rec.split.partSize))
       : (rec.totalSize || rec.upload.partCount * rec.upload.partSize);
-    const bits = base64ToBits(rec.upload.bits, rec.upload.partCount);
-    bytes += doneBytesFor(bits, rec.upload.partCount, rec.upload.partSize, partTotal);
+    if (typeof rec.upload.doneCount === "number" && rec.upload.doneCount >= 0) {
+      bytes += Math.min(partTotal, rec.upload.doneCount * rec.upload.partSize);
+    } else {
+      const bits = base64ToBits(rec.upload.bits, rec.upload.partCount);
+      bytes += doneBytesFor(bits, rec.upload.partCount, rec.upload.partSize, partTotal);
+    }
   }
   if (total > 0) return Math.min(total, Math.max(0, bytes));
   return Math.max(0, bytes);

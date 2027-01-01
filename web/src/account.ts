@@ -2401,32 +2401,36 @@ async function sendAccountFileWithProgress(
     onProgress?.(0, size);
   }
 
-  // Persist helper: throttled write during normal upload, synchronous flush on hide/crash/error.
+  // Persist helper: throttled write during normal upload (every 2.5s), synchronous flush on hide/crash/error.
   let lastPersist = 0;
-  const writeUploadNow = () => {
+  let lastIdbFlush = 0;
+  const writeUploadNow = (forceIdb = true) => {
     if (!resume) return;
-    lastPersist = Date.now();
+    const now = Date.now();
+    lastPersist = now;
+    const flushIdb = forceIdb || now - lastIdbFlush >= 5000;
+    if (flushIdb) lastIdbFlush = now;
     resume.record.upload = {
       fileId: String(fileId),
       partSize,
       partCount: totalParts,
       bits: backupResume.bitsToBase64(bits),
-      doneCount: backupResume.countBits(bits, totalParts),
+      doneCount: doneParts,
       partIndex,
       dcId,
     };
-    backupResume.writeResume(resume.key, resume.record);
+    backupResume.writeResume(resume.key, resume.record, flushIdb);
   };
   const persistUpload = () => {
     if (!resume) return;
-    if (Date.now() - lastPersist < 1000) return;
-    writeUploadNow();
+    if (Date.now() - lastPersist < 2500) return;
+    writeUploadNow(false);
   };
 
   // Flush progress immediately when Android backgrounds or discards the tab.
-  const onFlush = () => writeUploadNow();
+  const onFlush = () => writeUploadNow(true);
   const onVis = () => {
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") writeUploadNow();
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") writeUploadNow(true);
   };
   if (resume && typeof window !== "undefined") {
     window.addEventListener("pagehide", onFlush);
@@ -2435,7 +2439,7 @@ async function sendAccountFileWithProgress(
 
   try {
     // Write an initial record (so a crash before the first part finishes is still tracked).
-    if (resume && !savedUpload) writeUploadNow();
+    if (resume && !savedUpload) writeUploadNow(true);
 
     let attempt = 0;
     // eslint-disable-next-line no-constant-condition
@@ -2446,7 +2450,8 @@ async function sendAccountFileWithProgress(
         size,
         partSize,
         dcId,
-        maxInflight: 2,
+        // Match teleproto's 4-8 parallel upload sessions (4 MB resource budget); 6 x 512 KB = 3 MB in flight.
+        maxInflight: 6,
         read: readSlice,
         signal,
         onPart: () => {
@@ -2479,17 +2484,17 @@ async function sendAccountFileWithProgress(
       try {
         await uploader.run();
       } catch (e) {
-        writeUploadNow();
+        writeUploadNow(true);
         if (signal?.aborted) throw new Error("Cancelled.");
         throw e;
       }
       if (signal?.aborted) {
-        writeUploadNow();
+        writeUploadNow(true);
         throw new Error("Cancelled.");
       }
 
       // Force a final persist with all bits.
-      writeUploadNow();
+      writeUploadNow(true);
 
       const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: file.name || "file" });
       try {

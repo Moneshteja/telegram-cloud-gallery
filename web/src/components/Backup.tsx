@@ -366,11 +366,24 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       if (keepAliveEnabled) {
         bgKeepAlive.updateKeepAliveProgress(p?.done || 0, p?.total || 1, name, loaded, total);
       }
-    } else if (typeof ab.showBackupProgress === "function" && (force || now - androidNotifEmitRef.current >= 1000)) {
+    } else if (
+      (typeof ab.showBackupProgressPct === "function" || typeof ab.showBackupProgress === "function") &&
+      (force || now - androidNotifEmitRef.current >= 500)
+    ) {
       androidNotifEmitRef.current = now;
-      const pct = total > 0 ? Math.round((Math.max(0, Math.min(loaded, total)) / total) * 100) : 0;
+      const doneFiles = p?.done || 0;
+      const totalFiles = Math.max(1, p?.total || 1);
+      const safeLoaded = Math.max(0, Math.min(loaded, total || loaded));
+      const pct = total > 0 ? Math.round((safeLoaded / total) * 100) : 0;
+      const sizeText = total > 0 ? `${mbText(safeLoaded)} / ${mbText(total)} MB` : `${mbText(safeLoaded)} MB`;
+      const detail = `${name} · ${sizeText}`;
       try {
-        ab.showBackupProgress(p?.done || 0, p?.total || 1, `${name} · ${pct}%`);
+        if (typeof ab.showBackupProgressPct === "function") {
+          ab.showBackupProgressPct(doneFiles, totalFiles, pct, detail);
+        } else {
+          const overallPct = Math.max(0, Math.min(100, Math.round(((doneFiles + pct / 100) / totalFiles) * 100)));
+          ab.showBackupProgress(overallPct, 100, detail);
+        }
       } catch {
         /* ignore */
       }
@@ -1451,8 +1464,11 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           } else {
             if (lazyReader) lazyReader.close();
             setMessage(resumedBytes > 0 ? `Resuming ${item.file.name} from ${resumedPct}%…` : `Reading ${item.file.name}…`);
-            if (typeof b.showBackupProgress === "function") {
-              b.showBackupProgress(i, entries.length, resumedBytes > 0 ? `Resuming ${item.file.name} (${resumedPct}%)` : `Reading ${item.file.name}`);
+            if (typeof b.showBackupProgressPct === "function") {
+              b.showBackupProgressPct(i, entries.length, resumedPct, resumedBytes > 0 ? `Resuming ${item.file.name}` : `Reading ${item.file.name}`);
+            } else if (typeof b.showBackupProgress === "function") {
+              const overallPct = Math.max(0, Math.min(100, Math.round(((i + resumedPct / 100) / Math.max(1, entries.length)) * 100)));
+              b.showBackupProgress(overallPct, 100, resumedBytes > 0 ? `Resuming ${item.file.name}` : `Reading ${item.file.name}`);
             }
             const file = await readAndroidFile(b, item.folderId, item.file, ctrl.signal, (loaded, total) => {
               if (resumedBytes === 0) emitFileProgress(`Reading: ${item.file.name}`, loaded, total);

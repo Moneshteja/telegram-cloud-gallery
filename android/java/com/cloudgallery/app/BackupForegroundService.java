@@ -112,16 +112,19 @@ public class BackupForegroundService extends Service {
     }
 
     public static void updateProgress(Context ctx, int done, int total, String current) {
+        updateProgressPct(ctx, done, total, -1, current);
+    }
+
+    public static void updateProgressPct(Context ctx, int done, int total, int filePct, String current) {
         long now = System.currentTimeMillis();
         BackupForegroundService svc = activeRef.get();
         if (svc != null && running) {
-            // Fast path: update notification directly on main looper without spamming startService().
             final int fDone = done;
             final int fTotal = total;
+            final int fPct = filePct;
             final String fCurrent = current == null ? "" : current;
             backupActive = true;
-            if (now - lastNotifUpdateMs < 500L && fDone < fTotal) {
-                // Still reset watchdog promptly even if skipping a redundant UI redraw.
+            if (now - lastNotifUpdateMs < 450L && (fTotal <= 0 || fDone < fTotal) && fPct < 100) {
                 svc.handler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -140,10 +143,32 @@ public class BackupForegroundService extends Service {
                     s.handler.removeCallbacks(s.startupWatchdog);
                     s.handler.removeCallbacks(s.cancelHardStop);
                     s.resetStallWatchdog();
-                    String text = fTotal > 0
-                            ? (fDone + "/" + fTotal + (!fCurrent.isEmpty() ? "  ·  " + fCurrent : ""))
-                            : (!fCurrent.isEmpty() ? fCurrent : "Backing up…");
-                    Notification n = s.buildProgressNotification("Backing up to Telegram", text, fDone, fTotal);
+                    int progressVal = 0;
+                    int progressMax = 0;
+                    String title = "Backing up to Telegram";
+                    String text = !fCurrent.isEmpty() ? fCurrent : "Backing up…";
+                    if (fTotal > 0 && fPct >= 0) {
+                        int clampedPct = Math.max(0, Math.min(100, fPct));
+                        double frac = ((double) Math.max(0, Math.min(fDone, fTotal)) + (clampedPct / 100.0)) / (double) fTotal;
+                        progressMax = 1000;
+                        progressVal = (int) Math.max(0, Math.min(1000, Math.round(frac * 1000.0)));
+                        int overallPct = (int) Math.max(0, Math.min(100, Math.round(frac * 100.0)));
+                        if (fTotal == 1) {
+                            title = "Backing up · " + clampedPct + "%";
+                        } else {
+                            int fileIdx = Math.min(fTotal, Math.max(1, fDone + (clampedPct < 100 ? 1 : 0)));
+                            title = "Backing up " + fileIdx + "/" + fTotal + " · " + overallPct + "%";
+                        }
+                    } else if (fTotal > 0) {
+                        progressMax = fTotal;
+                        progressVal = Math.max(0, Math.min(fDone, fTotal));
+                        if (fTotal == 100) {
+                            title = "Backing up · " + progressVal + "%";
+                        } else {
+                            title = "Backing up " + progressVal + "/" + fTotal;
+                        }
+                    }
+                    Notification n = s.buildProgressNotification(title, text, progressVal, progressMax);
                     if (!s.foregroundStarted) {
                         s.promoteForeground(n);
                     } else {

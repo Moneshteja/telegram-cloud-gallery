@@ -1324,6 +1324,12 @@ final class BackupWebViewHost {
         }
 
         @JavascriptInterface
+        public void showBackupProgressPct(int done, int total, int filePct, String current) {
+            if (!isTrustedOrigin()) return;
+            BackupForegroundService.updateProgressPct(appCtx, done, total, filePct, current);
+        }
+
+        @JavascriptInterface
         public void showBackupResult(int okCount, int failCount, String details) {
             if (!isTrustedOrigin()) return;
             BackupForegroundService.finish(appCtx, true, okCount, failCount, details);

@@ -41,7 +41,11 @@ jobs:
         run: |
           mkdir -p _site
           cp -r web-dist/assets/. _site/
-          if [ -f dist/CloudGallery.apk ]; then cp dist/CloudGallery.apk _site/CloudGallery.apk; fi
+          if [ -f dist/CloudGallery.apk ]; then
+            cp dist/CloudGallery.apk _site/CloudGallery.apk
+          elif [ -f public/CloudGallery.apk ]; then
+            cp public/CloudGallery.apk _site/CloudGallery.apk
+          fi
           cp public/download.html _site/download.html
           touch _site/.nojekyll
       - uses: actions/configure-pages@v5
@@ -53,10 +57,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          APK_FILE=""
           if [ -f dist/CloudGallery.apk ]; then
-            gh release upload apk-v3.0 dist/CloudGallery.apk --clobber
+            APK_FILE="dist/CloudGallery.apk"
+          elif [ -f public/CloudGallery.apk ]; then
+            APK_FILE="public/CloudGallery.apk"
+          fi
+          if [ -n "$APK_FILE" ]; then
+            if gh release view apk-v4.0 >/dev/null 2>&1; then
+              gh release upload apk-v4.0 "$APK_FILE" --clobber
+            else
+              gh release create apk-v4.0 "$APK_FILE" \
+                --title "Telegram Cloud Gallery APK 4.0" \
+                --notes "APK 4.0 (versionCode 16): real dataSync Foreground Service while backing up only, automatic scheduled backups with BootReceiver, persistent SAF folder checks, and hardened WebView/JS bridge security. Uninstall older APKs signed with the previous key before installing."
+            fi
           else
-            echo "No APK built; skipping release upload."
+            echo "No APK available; skipping release upload."
           fi
   deploy:
     environment:

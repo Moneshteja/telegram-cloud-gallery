@@ -1257,6 +1257,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       const chunks: Uint8Array[] = [];
       let totalRead = 0;
+      let lastYield = Date.now();
       for (let off = 0; off < clampedLen; off += maxChunk) {
         const want = Math.min(maxChunk, clampedLen - off);
         const b64 = b.readBackupRangeAt(rangeId, offset + off, want);
@@ -1267,7 +1268,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         chunks.push(u8);
         totalRead += u8.byteLength;
         if (u8.byteLength < want) break;
-        await new Promise((r) => setTimeout(r, 0));
+        if (Date.now() - lastYield >= 16) {
+          lastYield = Date.now();
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
       const out = new Uint8Array(totalRead);
       let pos = 0;

@@ -662,11 +662,15 @@ export async function sendBackupFile(
     if (readSlice) {
       const pieceParts: BlobPart[] = [];
       const SUB = 512 * 1024;
+      let lastYield = Date.now();
       for (let off = 0; off < partLen; off += SUB) {
         if (signal?.aborted) return { ok: false, error: "Cancelled." };
         const chunk = await readSlice(start + off, Math.min(SUB, partLen - off));
         pieceParts.push(chunk as BlobPart);
-        await new Promise((r) => setTimeout(r, 0));
+        if (Date.now() - lastYield >= 16) {
+          lastYield = Date.now();
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
       part = new File(pieceParts, partName, { type: mime });
     } else {

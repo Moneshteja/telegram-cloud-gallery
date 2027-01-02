@@ -2503,7 +2503,7 @@ async function sendAccountFileWithProgress(
     onProgress?.(0, size);
   }
 
-  // Persist helper: flush every 1s to localStorage + synchronous Android SharedPreferences,
+  // Persist helper: flush every 2.5s to localStorage + async coalesced Android SharedPreferences,
   // and immediately on the first completed part, error, cancel, hide, or finish.
   let lastPersist = 0;
   let lastIdbFlush = 0;
@@ -2512,7 +2512,7 @@ async function sendAccountFileWithProgress(
     if (!resume) return;
     const now = Date.now();
     lastPersist = now;
-    const flushIdb = forceIdb || now - lastIdbFlush >= 4000;
+    const flushIdb = forceIdb || now - lastIdbFlush >= 5000;
     if (flushIdb) lastIdbFlush = now;
     resume.record.upload = {
       fileId: String(fileId),
@@ -2532,7 +2532,7 @@ async function sendAccountFileWithProgress(
       writeUploadNow(true);
       return;
     }
-    if (Date.now() - lastPersist < 1000) return;
+    if (Date.now() - lastPersist < 2500) return;
     writeUploadNow(false);
   };
 

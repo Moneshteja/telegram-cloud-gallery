@@ -78,7 +78,11 @@ final class BackupWebViewHost {
         FileInputStream fis;
         FileChannel channel;
         final long size;
+        boolean positionalOk = true;
         boolean seekable = true;
+        InputStream seqIn;
+        long seqOffset = 0L;
+        byte[] readBuf;
 
         RangeFile(Uri docUri, android.os.ParcelFileDescriptor pfd, FileInputStream fis, FileChannel channel, long size) {
             this.docUri = docUri;
@@ -88,7 +92,24 @@ final class BackupWebViewHost {
             this.size = size;
         }
 
+        byte[] ensureBuf(int cap) {
+            if (readBuf == null || readBuf.length < cap) {
+                readBuf = new byte[cap];
+            }
+            return readBuf;
+        }
+
+        void closeSeqQuietly() {
+            if (seqIn != null) {
+                try { seqIn.close(); } catch (IOException ignored) { /* ignore */ }
+                seqIn = null;
+            }
+            seqOffset = 0L;
+        }
+
         void closeQuietly() {
+            closeSeqQuietly();
+            readBuf = null;
             if (channel != null) {
                 try { channel.close(); } catch (IOException ignored) { /* ignore */ }
                 channel = null;
@@ -103,6 +124,14 @@ final class BackupWebViewHost {
             }
         }
     }
+
+    private final Object resumeLock = new Object();
+    private final java.util.concurrent.ExecutorService resumeExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean resumeLoaded = false;
+    private String latestResumeJson = "{}";
+    private boolean resumeCleared = false;
+    private boolean resumeFlushQueued = false;
 
     private static final String DOWNLOAD_SHIM =
             "(function(){if(window.__tgDl)return;window.__tgDl=true;" +
@@ -174,10 +203,48 @@ final class BackupWebViewHost {
         return webView;
     }
 
+    private void scheduleResumeFlushLocked() {
+        if (resumeFlushQueued) return;
+        resumeFlushQueued = true;
+        resumeExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                flushResumeJournalSync();
+            }
+        });
+    }
+
+    void flushResumeJournalSync() {
+        final String json;
+        final boolean cleared;
+        synchronized (resumeLock) {
+            if (!resumeLoaded) return;
+            resumeFlushQueued = false;
+            json = latestResumeJson;
+            cleared = resumeCleared;
+        }
+        try {
+            SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
+            if (cleared) {
+                sp.edit().remove(RESUME_KEY).commit();
+            } else {
+                sp.edit().putString(RESUME_KEY, json).commit();
+            }
+        } catch (Exception ignored) { /* ignore */ }
+    }
+
+    void requestResumeFlush() {
+        synchronized (resumeLock) {
+            if (!resumeLoaded) return;
+            scheduleResumeFlushLocked();
+        }
+    }
+
     void detachActivity(MainActivity activity) {
         MainActivity current = activityRef.get();
         if (current != activity) return;
         activityRef = new WeakReference<MainActivity>(null);
+        requestResumeFlush();
         if (webView != null) {
             ViewGroup parent = (ViewGroup) webView.getParent();
             if (parent != null) parent.removeView(webView);
@@ -210,6 +277,7 @@ final class BackupWebViewHost {
     }
 
     void onBackupStopped() {
+        requestResumeFlush();
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -1000,12 +1068,13 @@ final class BackupWebViewHost {
             }
             long offset = (long) Math.floor(offsetDouble);
             int cap = Math.max(1024, Math.min(length, 512 * 1024));
-            byte[] buf = new byte[cap];
             int total = 0;
             synchronized (rf) {
-                if (rf.seekable && rf.channel != null) {
+                byte[] buf = rf.ensureBuf(cap);
+                // Fast path 1: pread64 positional read (zero syscall seek overhead).
+                if (rf.positionalOk && rf.channel != null) {
                     try {
-                        ByteBuffer bb = ByteBuffer.wrap(buf);
+                        ByteBuffer bb = ByteBuffer.wrap(buf, 0, cap);
                         while (total < cap) {
                             int n = rf.channel.read(bb, offset + total);
                             if (n < 0) break;
@@ -1015,39 +1084,61 @@ final class BackupWebViewHost {
                         if (total <= 0) return "";
                         return Base64.encodeToString(buf, 0, total, Base64.NO_WRAP);
                     } catch (Exception ignored) {
-                        // Non-seekable SAF provider (e.g. cloud pipe); fall back to streaming skip.
+                        rf.positionalOk = false;
+                        total = 0;
+                    }
+                }
+                // Fast path 2: lseek + read (works on some Android FUSE providers where pread fails).
+                if (rf.seekable && rf.channel != null) {
+                    try {
+                        rf.channel.position(offset);
+                        ByteBuffer bb = ByteBuffer.wrap(buf, 0, cap);
+                        while (total < cap) {
+                            int n = rf.channel.read(bb);
+                            if (n < 0) break;
+                            if (n == 0) continue;
+                            total += n;
+                        }
+                        if (total <= 0) return "";
+                        return Base64.encodeToString(buf, 0, total, Base64.NO_WRAP);
+                    } catch (Exception ignored) {
                         rf.seekable = false;
                         total = 0;
                     }
                 }
-                InputStream in = null;
+                // O(N) fallback for non-seekable providers: keep sequential InputStream cursor open
+                // instead of reopening and skipping from byte 0 on every chunk!
                 try {
-                    in = appCtx.getContentResolver().openInputStream(rf.docUri);
-                    if (in == null) return "ERR:Could not read the file.";
-                    long remainingSkip = offset;
+                    if (rf.seqIn == null || offset < rf.seqOffset) {
+                        rf.closeSeqQuietly();
+                        rf.seqIn = appCtx.getContentResolver().openInputStream(rf.docUri);
+                        rf.seqOffset = 0L;
+                    }
+                    if (rf.seqIn == null) return "ERR:Could not read the file.";
+                    long remainingSkip = offset - rf.seqOffset;
                     while (remainingSkip > 0) {
-                        long skipped = in.skip(remainingSkip);
+                        long skipped = rf.seqIn.skip(remainingSkip);
                         if (skipped > 0) {
                             remainingSkip -= skipped;
+                            rf.seqOffset += skipped;
                         } else {
-                            int b = in.read();
+                            int b = rf.seqIn.read();
                             if (b < 0) return "";
                             remainingSkip -= 1;
+                            rf.seqOffset += 1;
                         }
                     }
                     while (total < cap) {
-                        int n = in.read(buf, total, cap - total);
+                        int n = rf.seqIn.read(buf, total, cap - total);
                         if (n < 0) break;
                         total += n;
+                        rf.seqOffset += n;
                     }
                     if (total <= 0) return "";
                     return Base64.encodeToString(buf, 0, total, Base64.NO_WRAP);
                 } catch (Exception e) {
+                    rf.closeSeqQuietly();
                     return "ERR:Could not read the file.";
-                } finally {
-                    if (in != null) {
-                        try { in.close(); } catch (IOException ignored) { /* ignore */ }
-                    }
                 }
             }
         }
@@ -1067,12 +1158,18 @@ final class BackupWebViewHost {
         @JavascriptInterface
         public String getResumeJournal() {
             if (!isTrustedOrigin()) return "{}";
-            try {
-                SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
-                String raw = sp.getString(RESUME_KEY, "{}");
-                return (raw == null || raw.isEmpty()) ? "{}" : raw;
-            } catch (Exception e) {
-                return "{}";
+            synchronized (resumeLock) {
+                if (!resumeLoaded) {
+                    try {
+                        SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
+                        String raw = sp.getString(RESUME_KEY, "{}");
+                        latestResumeJson = (raw == null || raw.isEmpty()) ? "{}" : raw;
+                    } catch (Exception e) {
+                        latestResumeJson = "{}";
+                    }
+                    resumeLoaded = true;
+                }
+                return latestResumeJson;
             }
         }
 
@@ -1080,21 +1177,26 @@ final class BackupWebViewHost {
         public boolean setResumeJournal(String json) {
             if (!isTrustedOrigin()) return false;
             if (json == null || json.length() > MAX_RESUME_JSON_BYTES) return false;
-            try {
-                SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
-                return sp.edit().putString(RESUME_KEY, json).commit();
-            } catch (Exception e) {
-                return false;
+            // Update in-memory immediately and commit asynchronously on a dedicated writer thread
+            // so flash fsync never stalls the WebView JS thread or parallel upload sockets.
+            synchronized (resumeLock) {
+                latestResumeJson = json;
+                resumeCleared = false;
+                resumeLoaded = true;
+                scheduleResumeFlushLocked();
             }
+            return true;
         }
 
         @JavascriptInterface
         public void clearResumeJournal() {
             if (!isTrustedOrigin()) return;
-            try {
-                SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
-                sp.edit().remove(RESUME_KEY).commit();
-            } catch (Exception ignored) { /* ignore */ }
+            synchronized (resumeLock) {
+                latestResumeJson = "{}";
+                resumeCleared = true;
+                resumeLoaded = true;
+                scheduleResumeFlushLocked();
+            }
         }
 
         @JavascriptInterface

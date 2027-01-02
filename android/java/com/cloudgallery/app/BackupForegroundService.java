@@ -96,6 +96,7 @@ public class BackupForegroundService extends Service {
     private static volatile java.lang.ref.WeakReference<BackupForegroundService> activeRef =
             new java.lang.ref.WeakReference<BackupForegroundService>(null);
     private static volatile long lastNotifUpdateMs = 0L;
+    private static volatile int lastNotifDone = -1;
 
     public static void startActive(Context ctx, int total, String current) {
         Intent i = new Intent(ctx, BackupForegroundService.class);
@@ -124,7 +125,8 @@ public class BackupForegroundService extends Service {
             final int fPct = filePct;
             final String fCurrent = current == null ? "" : current;
             backupActive = true;
-            if (now - lastNotifUpdateMs < 450L && (fTotal <= 0 || fDone < fTotal) && fPct < 100) {
+            boolean importantEdge = (fPct == 0) || (fPct == 100) || (fDone != lastNotifDone) || (fTotal > 0 && fDone >= fTotal);
+            if (!importantEdge && now - lastNotifUpdateMs < 150L) {
                 svc.handler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -135,6 +137,7 @@ public class BackupForegroundService extends Service {
                 return;
             }
             lastNotifUpdateMs = now;
+            lastNotifDone = fDone;
             svc.handler.post(new Runnable() {
                 @Override
                 public void run() {
@@ -148,16 +151,15 @@ public class BackupForegroundService extends Service {
                     String title = "Backing up to Telegram";
                     String text = !fCurrent.isEmpty() ? fCurrent : "Backing up…";
                     if (fTotal > 0 && fPct >= 0) {
+                        // Match the in-app progress bar 1-to-1: show the active file's exact % and fill.
                         int clampedPct = Math.max(0, Math.min(100, fPct));
-                        double frac = ((double) Math.max(0, Math.min(fDone, fTotal)) + (clampedPct / 100.0)) / (double) fTotal;
-                        progressMax = 1000;
-                        progressVal = (int) Math.max(0, Math.min(1000, Math.round(frac * 1000.0)));
-                        int overallPct = (int) Math.max(0, Math.min(100, Math.round(frac * 100.0)));
+                        progressMax = 100;
+                        progressVal = clampedPct;
                         if (fTotal == 1) {
                             title = "Backing up · " + clampedPct + "%";
                         } else {
                             int fileIdx = Math.min(fTotal, Math.max(1, fDone + (clampedPct < 100 ? 1 : 0)));
-                            title = "Backing up " + fileIdx + "/" + fTotal + " · " + overallPct + "%";
+                            title = "Backing up " + fileIdx + "/" + fTotal + " · " + clampedPct + "%";
                         }
                     } else if (fTotal > 0) {
                         progressMax = fTotal;
@@ -340,6 +342,7 @@ public class BackupForegroundService extends Service {
         backupActive = false;
         scheduledLaunch = false;
         scheduledStartedAt = 0L;
+        lastNotifDone = -1;
         releaseWakeLock();
 
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);

@@ -318,6 +318,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
   const progressRef = useRef<{ done: number; total: number; current: string } | null>(null);
   progressRef.current = progress;
+  function setRunProgress(next: { done: number; total: number; current: string } | null): void {
+    progressRef.current = next;
+    setProgress(next);
+  }
   // Progress of the one file that is being sent now: bytes sent and total bytes.
   const [fileProgress, setFileProgress] = useState<{ name: string; loaded: number; total: number } | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -368,7 +372,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
     } else if (
       (typeof ab.showBackupProgressPct === "function" || typeof ab.showBackupProgress === "function") &&
-      (force || now - androidNotifEmitRef.current >= 500)
+      (force || now - androidNotifEmitRef.current >= 350)
     ) {
       androidNotifEmitRef.current = now;
       const doneFiles = p?.done || 0;
@@ -381,8 +385,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         if (typeof ab.showBackupProgressPct === "function") {
           ab.showBackupProgressPct(doneFiles, totalFiles, pct, detail);
         } else {
-          const overallPct = Math.max(0, Math.min(100, Math.round(((doneFiles + pct / 100) / totalFiles) * 100)));
-          ab.showBackupProgress(overallPct, 100, detail);
+          ab.showBackupProgress(pct, 100, detail);
         }
       } catch {
         /* ignore */
@@ -1408,7 +1411,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const out: UploadResult[] = [];
       let deleted = 0;
       setMessage(`Found ${entries.length} new file(s). Starting backup…`);
-      setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
+      setRunProgress({ done: 0, total: entries.length, current: entries[0].file.name });
       // Promote to a real Android Foreground Service (type=dataSync) ONLY while uploading.
       if (typeof b.startBackupService === "function") {
         b.startBackupService(entries.length, entries[0].file.name);
@@ -1422,7 +1425,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       for (let i = 0; i < entries.length; i += 1) {
         if (cancelRunRef.current) break;
         const item = entries[i];
-        setProgress({ done: i, total: entries.length, current: item.file.name });
+        setRunProgress({ done: i, total: entries.length, current: item.file.name });
         const target = chatForFolder(item.key);
         const existingRec = backupResume.readResume(item.sig);
         const resumeMatches =
@@ -1467,8 +1470,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             if (typeof b.showBackupProgressPct === "function") {
               b.showBackupProgressPct(i, entries.length, resumedPct, resumedBytes > 0 ? `Resuming ${item.file.name}` : `Reading ${item.file.name}`);
             } else if (typeof b.showBackupProgress === "function") {
-              const overallPct = Math.max(0, Math.min(100, Math.round(((i + resumedPct / 100) / Math.max(1, entries.length)) * 100)));
-              b.showBackupProgress(overallPct, 100, resumedBytes > 0 ? `Resuming ${item.file.name}` : `Reading ${item.file.name}`);
+              b.showBackupProgress(resumedPct, 100, resumedBytes > 0 ? `Resuming ${item.file.name}` : `Reading ${item.file.name}`);
             }
             const file = await readAndroidFile(b, item.folderId, item.file, ctrl.signal, (loaded, total) => {
               if (resumedBytes === 0) emitFileProgress(`Reading: ${item.file.name}`, loaded, total);
@@ -1507,7 +1509,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         out.push({ name: item.file.name, ok, error: ok ? "" : err });
       }
 
-      setProgress({ done: out.length, total: entries.length, current: "" });
+      setRunProgress({ done: out.length, total: entries.length, current: "" });
       setFileProgress(null);
       setResults(out);
       const failed = out.filter((r) => !r.ok).length;
@@ -1615,7 +1617,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       const deleteAfter = deleteAfterBackup();
       const out: UploadResult[] = [];
-      setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
+      setRunProgress({ done: 0, total: entries.length, current: entries[0].file.name });
       if (!getAndroidBridge()) {
         backupNotify.resetProgressNotification();
         backupNotify.showBackupProgressNotification(0, entries.length, entries[0].file.name, 0, entries[0].file.size, true);
@@ -1624,7 +1626,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
-        setProgress({ done: i, total: entries.length, current: entry.file.name });
+        setRunProgress({ done: i, total: entries.length, current: entry.file.name });
         const ctrl = new AbortController();
         cancelRef.current = ctrl;
         setCancelling(false);
@@ -1652,7 +1654,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         out.push({ name: entry.file.name, ok, error: ok ? "" : err });
       }
 
-      setProgress({ done: entries.length, total: entries.length, current: "" });
+      setRunProgress({ done: entries.length, total: entries.length, current: "" });
       setFileProgress(null);
       setResults(out);
       const failed = out.filter((r) => !r.ok).length;
@@ -1703,7 +1705,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setMessage(null);
     setResults([]);
     const out: UploadResult[] = [];
-    setProgress({ done: 0, total: toSend.length, current: toSend[0].name });
+    setRunProgress({ done: 0, total: toSend.length, current: toSend[0].name });
     if (!getAndroidBridge()) {
       backupNotify.resetProgressNotification();
       backupNotify.showBackupProgressNotification(0, toSend.length, toSend[0].name, 0, toSend[0].size, true);
@@ -1711,7 +1713,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
     for (let i = 0; i < toSend.length; i += 1) {
       const file = toSend[i];
-      setProgress({ done: i, total: toSend.length, current: file.name });
+      setRunProgress({ done: i, total: toSend.length, current: file.name });
       const ctrl = new AbortController();
       cancelRef.current = ctrl;
       setCancelling(false);
@@ -1731,7 +1733,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       out.push({ name: file.name, ok, error: ok ? "" : err });
     }
-    setProgress({ done: toSend.length, total: toSend.length, current: "" });
+    setRunProgress({ done: toSend.length, total: toSend.length, current: "" });
     setFileProgress(null);
     setResults(out);
     const failed = out.filter((r) => !r.ok).length;

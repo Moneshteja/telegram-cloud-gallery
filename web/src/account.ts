@@ -2482,7 +2482,8 @@ async function sendAccountFileWithProgress(
     : async (offset: number, length: number) => Buffer.from(await file.slice(offset, offset + length).arrayBuffer());
   const partIndex = resume?.partIndex ?? 0;
 
-  // Resume support: reuse the same fileId and already-uploaded 512 KB parts if they match this exact part.
+  // Resume support: ONLY active when resume tracking is enabled.
+  // In Fast upload mode (`resume` is undefined), skip bitsets, storage writes, and listeners completely.
   const rec = resume?.record || null;
   let savedUpload = rec && rec.upload ? rec.upload : null;
   if (
@@ -2495,25 +2496,24 @@ async function sendAccountFileWithProgress(
     savedUpload = null; // mismatched layout, part index, or DC; start this part fresh
   }
   let fileId: any = savedUpload ? bigInt(savedUpload.fileId) : helpers.generateRandomLong(true);
-  let bits = savedUpload ? backupResume.base64ToBits(savedUpload.bits, totalParts) : backupResume.newBits(totalParts);
-  let doneParts = savedUpload ? backupResume.countBits(bits, totalParts) : 0;
-  if (savedUpload && doneParts > 0) {
+  let bits: Uint8Array | null = resume
+    ? savedUpload
+      ? backupResume.base64ToBits(savedUpload.bits, totalParts)
+      : backupResume.newBits(totalParts)
+    : null;
+  let doneParts = bits && savedUpload ? backupResume.countBits(bits, totalParts) : 0;
+  if (bits && savedUpload && doneParts > 0) {
     onProgress?.(Math.min(size, backupResume.doneBytesFor(bits, totalParts, partSize, size)), size);
   } else {
     onProgress?.(0, size);
   }
 
-  // Persist helper: flush every 2.5s to localStorage + async coalesced Android SharedPreferences,
-  // and immediately on the first completed part, error, cancel, hide, or finish.
+  // Fully asynchronous fire-and-forget checkpointing: never blocks uploads waiting for storage ack.
+  // Forces immediate flush only on background hide, cancel, or error.
   let lastPersist = 0;
-  let lastIdbFlush = 0;
-  let savedAnyPart = doneParts > 0;
-  const writeUploadNow = (forceIdb = true) => {
-    if (!resume) return;
-    const now = Date.now();
-    lastPersist = now;
-    const flushIdb = forceIdb || now - lastIdbFlush >= 5000;
-    if (flushIdb) lastIdbFlush = now;
+  const writeUploadAsync = (flushNow = false) => {
+    if (!resume || !bits) return;
+    lastPersist = Date.now();
     resume.record.upload = {
       fileId: String(fileId),
       partSize,
@@ -2523,23 +2523,19 @@ async function sendAccountFileWithProgress(
       partIndex,
       dcId,
     };
-    backupResume.writeResume(resume.key, resume.record, flushIdb);
+    backupResume.writeResume(resume.key, resume.record, flushNow);
   };
+  const writeUploadNow = (flushNow = true) => writeUploadAsync(flushNow);
   const persistUpload = () => {
     if (!resume) return;
-    if (!savedAnyPart) {
-      savedAnyPart = true;
-      writeUploadNow(true);
-      return;
-    }
-    if (Date.now() - lastPersist < 2500) return;
-    writeUploadNow(false);
+    if (Date.now() - lastPersist < 3000) return;
+    writeUploadAsync(false);
   };
 
   // Flush progress immediately when Android backgrounds or discards the tab.
-  const onFlush = () => writeUploadNow(true);
+  const onFlush = () => writeUploadAsync(true);
   const onVis = () => {
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") writeUploadNow(true);
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") writeUploadAsync(true);
   };
   if (resume && typeof window !== "undefined") {
     window.addEventListener("pagehide", onFlush);
@@ -2547,8 +2543,8 @@ async function sendAccountFileWithProgress(
   }
 
   try {
-    // Write an initial record (so a crash before the first part finishes is still tracked).
-    if (resume && !savedUpload) writeUploadNow(true);
+    // Track an initial record asynchronously (never stalls upload start).
+    if (resume && !savedUpload) writeUploadAsync(false);
 
     let attempt = 0;
     // eslint-disable-next-line no-constant-condition
@@ -2559,8 +2555,8 @@ async function sendAccountFileWithProgress(
         size,
         partSize,
         dcId,
-        // Match teleproto's 4-8 parallel upload sessions (4 MB resource budget); 6 x 512 KB = 3 MB in flight.
-        maxInflight: 6,
+        // Fast mode uses teleproto's full 4 MB budget (8 x 512 KB); resumable keeps 6 x 512 KB.
+        maxInflight: resume ? 6 : 8,
         read: readSlice,
         signal,
         onPart: () => {
@@ -2568,42 +2564,43 @@ async function sendAccountFileWithProgress(
           onProgress?.(Math.min(size, (doneParts / totalParts) * size), size);
         },
       } as any);
-      // Seed previously completed parts directly via origOnPartOk (no redundant storage writes).
-      const origOnPartOk = uploader.parts.onPartOk.bind(uploader.parts);
-      for (let i = 0; i < totalParts; i += 1) {
-        if (!backupResume.hasBit(bits, i)) continue;
-        const offset = i * partSize;
-        const partSizeI = Math.min(partSize, size - offset);
-        try {
-          origOnPartOk({ id: i, offset, size: partSizeI }, partSizeI);
-        } catch {
-          /* ignore */
+      if (bits) {
+        // Seed previously completed parts directly via origOnPartOk (no redundant storage writes).
+        const origOnPartOk = uploader.parts.onPartOk.bind(uploader.parts);
+        for (let i = 0; i < totalParts; i += 1) {
+          if (!backupResume.hasBit(bits, i)) continue;
+          const offset = i * partSize;
+          const partSizeI = Math.min(partSize, size - offset);
+          try {
+            origOnPartOk({ id: i, offset, size: partSizeI }, partSizeI);
+          } catch {
+            /* ignore */
+          }
         }
+        // Patch onPartOk to record newly completed part ids asynchronously.
+        uploader.parts.onPartOk = (part: any, received: number) => {
+          origOnPartOk(part, received);
+          if (bits) backupResume.setBit(bits, part.id);
+          persistUpload();
+        };
+        doneParts = backupResume.countBits(bits, totalParts);
+        onProgress?.(Math.min(size, backupResume.doneBytesFor(bits, totalParts, partSize, size)), size);
       }
-      // Patch onPartOk to record newly completed part ids.
-      uploader.parts.onPartOk = (part: any, received: number) => {
-        origOnPartOk(part, received);
-        backupResume.setBit(bits, part.id);
-        persistUpload();
-      };
-      // doneParts reflects seeded count + new parts; reset counter base.
-      doneParts = backupResume.countBits(bits, totalParts);
-      onProgress?.(Math.min(size, backupResume.doneBytesFor(bits, totalParts, partSize, size)), size);
 
       try {
         await uploader.run();
       } catch (e) {
-        writeUploadNow(true);
+        if (resume) writeUploadNow(true);
         if (signal?.aborted) throw new Error("Cancelled.");
         throw e;
       }
       if (signal?.aborted) {
-        writeUploadNow(true);
+        if (resume) writeUploadNow(true);
         throw new Error("Cancelled.");
       }
 
-      // Force a final persist with all bits.
-      writeUploadNow(true);
+      // Queue final async checkpoint with all bits (cleared right after SendMedia succeeds).
+      if (resume) writeUploadAsync(false);
 
       const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: displayName });
       try {
@@ -2636,14 +2633,14 @@ async function sendAccountFileWithProgress(
         forceFile: true,
       } as any);
       if (signal?.aborted) {
-        writeUploadNow();
+        if (resume) writeUploadNow(true);
         throw new Error("Cancelled.");
       }
       try {
         await c.invoke(new Api.messages.SendMedia({ peer, message: caption, media } as any));
       } catch (e: any) {
         if (signal?.aborted) {
-          writeUploadNow();
+          if (resume) writeUploadNow(true);
           throw new Error("Cancelled.");
         }
         const msg = String(e?.errorMessage || e?.message || "");
@@ -2651,16 +2648,17 @@ async function sendAccountFileWithProgress(
         // retry this file/part once with a fresh fileId.
         if (attempt === 1 && /FILE_PART|INPUT_FILE_INVALID/i.test(msg)) {
           fileId = helpers.generateRandomLong(true);
-          bits = backupResume.newBits(totalParts);
-          doneParts = 0;
-          savedAnyPart = false;
           if (resume) {
+            bits = backupResume.newBits(totalParts);
             resume.record.upload = null;
-            backupResume.writeResume(resume.key, resume.record);
+            backupResume.writeResume(resume.key, resume.record, false);
+          } else {
+            bits = null;
           }
+          doneParts = 0;
           continue;
         }
-        writeUploadNow();
+        if (resume) writeUploadNow(true);
         throw e;
       }
       if (signal?.aborted) throw new Error("Cancelled.");

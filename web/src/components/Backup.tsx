@@ -261,6 +261,23 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }, [backupAction]);
 
+  const [uploadMode, setUploadMode] = useState<"resumable" | "fast">(() => {
+    if (typeof window === "undefined") return "resumable";
+    try {
+      return localStorage.getItem("backup_upload_mode") === "fast" ? "fast" : "resumable";
+    } catch {
+      return "resumable";
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("backup_upload_mode", uploadMode);
+    } catch {
+      /* ignore */
+    }
+  }, [uploadMode]);
+
   // Bot state
   const [botStatus, setBotStatus] = useState<BotStatus | null>(null);
   const [botLoading, setBotLoading] = useState(true);
@@ -1366,14 +1383,17 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       return true;
     }
 
+    const isFast = uploadMode === "fast";
     cancelRunRef.current = false;
     setBusy(true);
     setError(null);
     setMessage("Scanning selected folders…");
     setResults([]);
-    // Ensure native Android resume journal is hydrated before matching unfinished files.
-    await backupResume.hydrateResumes();
-    refreshResumes();
+    // Only hydrate resume journal when Resumable tracking is enabled.
+    if (!isFast) {
+      await backupResume.hydrateResumes();
+      refreshResumes();
+    }
     // Yield immediately so React paints the spinner and status text before any native work.
     await new Promise((r) => setTimeout(r, 0));
     let finishedWithResult = false;
@@ -1420,15 +1440,23 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       await new Promise((r) => setTimeout(r, 0));
 
-      const lazyThreshold = mode === "bot" ? 19 * 1024 * 1024 : 10 * 1024 * 1024;
+      // Resumable mode uses lazy SAF reads above 10 MB (account) / 19 MB (bot) to skip uploaded parts.
+      // Fast mode buffers files <= 150 MB into RAM once so uploads run with zero JS-Java bridge overhead.
+      const lazyThreshold = isFast
+        ? 150 * 1024 * 1024
+        : mode === "bot"
+          ? 19 * 1024 * 1024
+          : 10 * 1024 * 1024;
 
       for (let i = 0; i < entries.length; i += 1) {
         if (cancelRunRef.current) break;
         const item = entries[i];
         setRunProgress({ done: i, total: entries.length, current: item.file.name });
         const target = chatForFolder(item.key);
-        const existingRec = backupResume.readResume(item.sig);
+        const resumeKey = isFast ? undefined : item.sig;
+        const existingRec = !isFast ? backupResume.readResume(item.sig) : null;
         const resumeMatches =
+          !isFast &&
           !!existingRec &&
           !!target &&
           backupResume.matchesResume(existingRec, mode, target.id, mode === "account" ? activeAccountId : null);
@@ -1457,7 +1485,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
               item.key,
               (loaded, total) => emitFileProgress(item.file.name, loaded, total),
               ctrl.signal,
-              item.sig,
+              resumeKey,
               lazyReader.readSlice,
               lazyReader.size,
             );
@@ -1481,7 +1509,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             } else {
               setMessage(resumedBytes > 0 ? `Resuming ${item.file.name} from ${resumedPct}%…` : `Uploading ${item.file.name}…`);
               emitFileProgress(item.file.name, Math.min(resumedBytes, file.size), file.size, true);
-              const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal, item.sig);
+              const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal, resumeKey);
               ok = res.ok;
               err = res.error;
               if (ok) emitFileProgress(item.file.name, file.size, file.size, true);
@@ -1632,7 +1660,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         setCancelling(false);
         let res: { ok: boolean; error: string } = { ok: false, error: "Upload failed." };
         try {
-          res = await uploadOne(entry.file, entry.key, (loaded, total) => emitFileProgress(entry.file.name, loaded, total), ctrl.signal, fileSignature(entry.file));
+          res = await uploadOne(entry.file, entry.key, (loaded, total) => emitFileProgress(entry.file.name, loaded, total), ctrl.signal, uploadMode === "fast" ? undefined : fileSignature(entry.file));
         } catch (e) {
           res = { ok: false, error: ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Upload failed." };
         } finally {
@@ -1693,7 +1721,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setMessage("No new files to back up. Everything selected was already sent.");
       return true;
     }
-    const resumeCount = toSend.filter((f) => !!backupResume.readResume(fileSignature(f))).length;
+    const resumeCount = uploadMode === "fast" ? 0 : toSend.filter((f) => !!backupResume.readResume(fileSignature(f))).length;
     const resumeNote = resumeCount > 0 ? ` (${resumeCount} will resume from saved progress)` : "";
     const okToSend = window.confirm(`Send ${toSend.length} new files${resumeNote}? Files cannot be deleted automatically in this browser.`);
     if (!okToSend) {
@@ -1719,7 +1747,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setCancelling(false);
       let res: { ok: boolean; error: string } = { ok: false, error: "Upload failed." };
       try {
-        res = await uploadOne(file, undefined, (loaded, total) => emitFileProgress(file.name, loaded, total), ctrl.signal, fileSignature(file));
+        res = await uploadOne(file, undefined, (loaded, total) => emitFileProgress(file.name, loaded, total), ctrl.signal, uploadMode === "fast" ? undefined : fileSignature(file));
       } catch (e) {
         res = { ok: false, error: ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Upload failed." };
       } finally {
@@ -2167,6 +2195,33 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
             <input type="radio" name="backup-action" checked={backupAction === "keep"} onChange={() => setBackupAction("keep")} /> Only backup: send files to Telegram and keep them on this device
           </label>
           <p style={{ fontSize: 12, color: "#666", marginTop: 8 }}>This choice is used by "Back up now", "Trigger backup now" and the daily auto-backup.</p>
+        </section>
+
+        <section className="card" style={{ margin: 16, padding: 16 }}>
+          <h3>Upload speed &amp; resume</h3>
+          <label style={{ display: "block", marginBottom: 6 }}>
+            <input
+              type="radio"
+              name="backup-upload-mode"
+              checked={uploadMode === "resumable"}
+              onChange={() => setUploadMode("resumable")}
+              disabled={busy}
+            />{" "}
+            <strong>Resumable (async progress tracking):</strong> saves progress asynchronously in the background without blocking uploads, so if the app closes or loses internet, it continues from the last saved checkpoint.
+          </label>
+          <label style={{ display: "block" }}>
+            <input
+              type="radio"
+              name="backup-upload-mode"
+              checked={uploadMode === "fast"}
+              onChange={() => setUploadMode("fast")}
+              disabled={busy}
+            />{" "}
+            <strong>Fast upload (no resume tracking):</strong> maximum upload speed (8 parallel streams, zero checkpoint tracking, direct RAM buffer up to 150 MB on Android). If stopped early, the current file starts over.
+          </label>
+          <p style={{ fontSize: 12, color: "#666", marginTop: 8, marginBottom: 0 }}>
+            Applies to both web app and Android APK for manual backups and daily auto-backup.
+          </p>
         </section>
 
         {mode === "bot" ? (

@@ -147,20 +147,6 @@ function readNativeMap(): Record<string, any> {
   }
 }
 
-function writeNativeMap(map: Record<string, any>): void {
-  const b = getNativeResumeBridge();
-  if (!b) return;
-  try {
-    if (Object.keys(map).length === 0) {
-      b.clearResumeJournal?.();
-    } else {
-      b.setResumeJournal?.(JSON.stringify(map));
-    }
-  } catch {
-    /* ignore */
-  }
-}
-
 export async function hydrateResumes(): Promise<void> {
   let target: Record<string, any> = readMap();
   let changed = false;
@@ -211,32 +197,87 @@ export async function hydrateResumes(): Promise<void> {
   }
 }
 
-/* ------------------------------ localStorage journal ------------------------------ */
+/* ------------------------------ localStorage journal (async coalesced) ------------------------------ */
+
+let cachedMap: Record<string, any> | null = null;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let flushPendingIdbKeys = new Set<string>();
 
 function readMap(): Record<string, any> {
+  if (cachedMap !== null) return cachedMap;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) {
+      const empty: Record<string, any> = {};
+      cachedMap = empty;
+      return empty;
+    }
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    const out: Record<string, any> = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    cachedMap = out;
+    return out;
   } catch {
-    return {};
+    const empty: Record<string, any> = {};
+    cachedMap = empty;
+    return empty;
   }
 }
 
-function saveMap(map: Record<string, any>): void {
+function flushMapNow(flushIdb = false): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  const map = cachedMap;
+  if (!map) return;
   try {
     prune(map);
-    if (Object.keys(map).length === 0) {
-      localStorage.removeItem(STORAGE_KEY);
-    } else {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+    const empty = Object.keys(map).length === 0;
+    const json = empty ? "" : JSON.stringify(map);
+    try {
+      if (empty) localStorage.removeItem(STORAGE_KEY);
+      else localStorage.setItem(STORAGE_KEY, json);
+    } catch {
+      /* ignore quota errors */
+    }
+    // Single JSON serialization reused for Android native async SharedPreferences writer.
+    const b = getNativeResumeBridge();
+    if (b) {
+      try {
+        if (empty) b.clearResumeJournal?.();
+        else b.setResumeJournal?.(json);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (flushIdb && flushPendingIdbKeys.size > 0) {
+      const keys = Array.from(flushPendingIdbKeys);
+      flushPendingIdbKeys.clear();
+      for (const k of keys) {
+        const rec = Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null;
+        if (rec) idbPut(k, rec);
+      }
     }
   } catch {
-    /* ignore quota errors */
+    /* ignore */
   }
-  // Synchronous native commit on Android so an abrupt process kill never loses progress.
-  writeNativeMap(map);
+}
+
+function scheduleAsyncFlush(): void {
+  if (flushTimer !== null) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flushMapNow(true);
+  }, 0);
+}
+
+function saveMap(map: Record<string, any>, immediate = true): void {
+  cachedMap = map;
+  if (immediate) {
+    flushMapNow(false);
+  } else {
+    scheduleAsyncFlush();
+  }
 }
 
 function clearLegacyKey(key: string): void {
@@ -260,27 +301,40 @@ export function readResume(key: string): ResumeRecord | null {
   }
 }
 
-export function writeResume(key: string, rec: ResumeRecord, syncIdb = true): void {
+// Asynchronous by default (flushNow=false): updates RAM immediately and coalesces
+// serialization + localStorage/IndexedDB/Android journal writes off the upload hot path.
+export function writeResume(key: string, rec: ResumeRecord, flushNow = false): void {
   try {
     if (!isSafeKey(key)) return;
     const target = readMap();
     const saved: ResumeRecord = { ...rec, version: 1, updatedAt: Date.now() };
     saved.uploadedBytes = computeUploadedBytes(saved);
     target[key] = saved;
-    saveMap(target);
-    if (syncIdb) idbPut(key, saved);
+    if (flushNow) {
+      flushPendingIdbKeys.delete(key);
+      saveMap(target, true);
+      idbPut(key, saved);
+    } else {
+      flushPendingIdbKeys.add(key);
+      saveMap(target, false);
+    }
   } catch {
     /* ignore */
   }
 }
 
+export function flushPendingResumes(): void {
+  flushMapNow(true);
+}
+
 export function clearResume(key: string): void {
   try {
     if (!isSafeKey(key)) return;
+    flushPendingIdbKeys.delete(key);
     const parsed = readMap();
     if (Object.prototype.hasOwnProperty.call(parsed, key)) {
       delete parsed[key];
-      saveMap(parsed);
+      saveMap(parsed, true);
     }
     clearLegacyKey(key);
     idbDelete(key);

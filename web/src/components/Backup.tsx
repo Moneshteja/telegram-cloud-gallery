@@ -5,7 +5,7 @@ import Spinner from "../../../components/Spinner";
 import { backend } from "../backend";
 import { sendBackupFile } from "../account";
 import * as localBot from "../localBot";
-import { isBackupDue, localDayKey } from "../backupSchedule";
+import { isBackupDue, localDayKey, scheduledForDay } from "../backupSchedule";
 import * as backupResume from "../backupResume";
 import * as backupNotify from "../backupNotify";
 import * as bgKeepAlive from "../backgroundKeepAlive";
@@ -304,6 +304,16 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   // The phone app (Android WebView) has no folder picker API. It uses the app bridge instead.
   const useAndroidFolders = !!getAndroidBridge();
   const [androidFolders, setAndroidFolders] = useState<AndroidFolder[]>([]);
+  const [androidFoldersLoaded, setAndroidFoldersLoaded] = useState(false);
+  const [scheduleDebug, setScheduleDebug] = useState<{
+    enabled?: boolean;
+    time?: string;
+    nextText?: string;
+    mode?: string;
+    exactAllowed?: boolean;
+    lastFiredText?: string;
+    lastStatus?: string;
+  } | null>(null);
 
   const [progress, setProgress] = useState<{ done: number; total: number; current: string } | null>(null);
   const progressRef = useRef<{ done: number; total: number; current: string } | null>(null);
@@ -675,6 +685,20 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   }, [autoEnabled, autoTime]);
 
+  const refreshScheduleDebug = useCallback(() => {
+    const b = getAndroidBridge();
+    if (!b || typeof b.getScheduleDebugInfo !== "function") {
+      setScheduleDebug(null);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(b.getScheduleDebugInfo() || "{}");
+      if (parsed && typeof parsed === "object") setScheduleDebug(parsed);
+    } catch {
+      setScheduleDebug(null);
+    }
+  }, []);
+
   // Keep the Android alarm in sync with the auto-backup toggle.
   useEffect(() => {
     const b = getAndroidBridge();
@@ -686,7 +710,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     } catch {
       /* ignore */
     }
-  }, [autoEnabled, autoTime]);
+    refreshScheduleDebug();
+  }, [autoEnabled, autoTime, refreshScheduleDebug]);
 
   const refreshNotifPermission = useCallback(() => {
     const b = getAndroidBridge();
@@ -709,7 +734,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     } catch {
       setExactAlarmAllowed(null);
     }
-  }, []);
+    refreshScheduleDebug();
+  }, [refreshScheduleDebug]);
 
   useEffect(() => {
     if (!useAndroidFolders) return;
@@ -727,7 +753,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
   const refreshAndroidFolders = useCallback(() => {
     const b = getAndroidBridge();
-    if (!b) return;
+    if (!b) {
+      setAndroidFoldersLoaded(true);
+      return;
+    }
     try {
       const arr = JSON.parse(b.listBackupFolders() || "[]");
       setAndroidFolders(
@@ -744,6 +773,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       );
     } catch {
       setAndroidFolders([]);
+    } finally {
+      setAndroidFoldersLoaded(true);
     }
   }, []);
 
@@ -1577,6 +1608,18 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
 
     void check();
     const id = window.setInterval(() => void check(), 60000);
+    // Also set a precise timeout for the next upcoming scheduled minute while the app is open.
+    let exactTimer: number | null = null;
+    try {
+      const now = new Date();
+      const target = scheduledForDay(now, autoTime);
+      if (target && target.getTime() > now.getTime()) {
+        const delayMs = Math.min(2147483647, target.getTime() - now.getTime() + 500);
+        exactTimer = window.setTimeout(() => void check(), delayMs);
+      }
+    } catch {
+      /* ignore */
+    }
     const onVisible = () => {
       if (document.visibilityState === "visible") void check();
     };
@@ -1584,18 +1627,25 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     return () => {
       cancelled = true;
       window.clearInterval(id);
+      if (exactTimer !== null) window.clearTimeout(exactTimer);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [autoEnabled, autoTime, autoStartPending, folderHandles, permMode, refreshFsPermissions, androidFolders, folderEnabled, useAndroidFolders, supportsFsAccess, autoReady, mode, botStatus, savedBotChat, backupChatId, activeAccountId]);
 
-  // Tapping the daily reminder opens the page with ?view=backup&autostart=1.
-  // Run today's backup as soon as the page and its data are ready.
+  // Headless scheduled alarm (or notification tap) opens ?view=backup&autostart=1.
+  // Wait for folders, bot/account state to finish loading before deciding to run or skip.
   useEffect(() => {
     if (!autoStartPending || autoStartRanRef.current) return;
-    if (useAndroidFolders && !getAndroidBridge()) return;
-    if (busy || botLoading || accountLoading) return;
+    const b = getAndroidBridge();
+    if (useAndroidFolders && !b) return;
+    if (busy || botLoading || accountLoading || (useAndroidFolders && !androidFoldersLoaded)) return;
     if (!hasAnyFolder || !autoReady) {
-      notifyAndroidBackupIdle();
+      const reason = !hasAnyFolder
+        ? "Skipped: no enabled backup folder"
+        : "Skipped: bot/account or chat not connected";
+      if (b && typeof b.reportScheduledSkip === "function") b.reportScheduledSkip(reason);
+      else notifyAndroidBackupIdle();
+      refreshScheduleDebug();
       return;
     }
     autoStartRanRef.current = true;
@@ -1608,11 +1658,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
     const today = localDayKey(new Date());
-    // A tap or alarm always retries today's backup, even if an earlier try failed.
-    // If today's backup already finished, shut down any idle foreground service immediately.
+    // If today's backup already finished, stop immediately (changing the schedule time clears this).
     try {
       if (localStorage.getItem("backup_last_run") === today) {
-        notifyAndroidBackupIdle();
+        if (b && typeof b.reportScheduledSkip === "function") b.reportScheduledSkip("Skipped: already ran today");
+        else notifyAndroidBackupIdle();
+        refreshScheduleDebug();
         return;
       }
     } catch {
@@ -1633,9 +1684,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         }
         setLastAutoRun(today);
       }
+      refreshScheduleDebug();
       notifyAndroidBackupIdle();
     })();
-  }, [autoStartPending, busy, botLoading, accountLoading, androidFolders, folderHandles, autoReady, mode, botStatus, backupChatId]);
+  }, [autoStartPending, busy, botLoading, accountLoading, androidFoldersLoaded, androidFolders, folderHandles, autoReady, mode, botStatus, backupChatId, refreshScheduleDebug]);
 
   if (botLoading || accountLoading) {
     return (
@@ -2315,12 +2367,49 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           </label>
           <label style={{ display: "block", marginBottom: 8 }}>
             Time:
-            <input type="time" value={autoTime} onChange={(e) => setAutoTime(e.target.value)} style={{ marginLeft: 8 }} />
+            <input
+              type="time"
+              value={autoTime}
+              onChange={(e) => {
+                const nextTime = e.target.value;
+                setAutoTime(nextTime);
+                // If user moves the schedule to a future minute today, clear today's latch so it fires cleanly.
+                try {
+                  const now = new Date();
+                  const today = localDayKey(now);
+                  const target = scheduledForDay(now, nextTime);
+                  if (target && target.getTime() > now.getTime()) {
+                    if (localStorage.getItem("backup_last_attempt") === today) localStorage.removeItem("backup_last_attempt");
+                    if (localStorage.getItem("backup_last_run") === today) {
+                      localStorage.removeItem("backup_last_run");
+                      setLastAutoRun("");
+                    }
+                  }
+                } catch {
+                  /* ignore */
+                }
+              }}
+              style={{ marginLeft: 8 }}
+            />
           </label>
-          <p style={{ fontSize: 12, color: "#666" }}>Last auto-backup: {lastAutoRun || "never"}</p>
+          <p style={{ fontSize: 12, color: "#666", marginBottom: 4 }}>Last auto-backup: {lastAutoRun || "never"}</p>
+          {useAndroidFolders && scheduleDebug ? (
+            <div style={{ fontSize: 12, color: "#475569", background: "#f1f5f9", borderRadius: 8, padding: "8px 10px", marginBottom: 10 }}>
+              <div>
+                <strong>Next alarm:</strong> {scheduleDebug.enabled ? (scheduleDebug.nextText || "pending") : "off"}
+                {scheduleDebug.mode ? ` · mode: ${scheduleDebug.mode}` : ""}
+              </div>
+              {scheduleDebug.lastFiredText ? (
+                <div><strong>Last fired:</strong> {scheduleDebug.lastFiredText}</div>
+              ) : null}
+              {scheduleDebug.lastStatus ? (
+                <div><strong>Last status:</strong> {scheduleDebug.lastStatus}</div>
+              ) : null}
+            </div>
+          ) : null}
           {useAndroidFolders && autoEnabled && notifPermission === "denied" ? (
             <div className="error-box" style={{ marginBottom: 8 }}>
-              <p style={{ marginTop: 0 }}>Notifications are off for this app. The daily reminder cannot show until you allow notifications.</p>
+              <p style={{ marginTop: 0 }}>Notifications are off for this app. Progress and status alerts cannot show until you allow notifications.</p>
               <button
                 type="button"
                 className="btn btn-primary"
@@ -2356,7 +2445,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           ) : null}
           {useAndroidFolders && autoEnabled && exactAlarmAllowed === false ? (
             <div className="empty-state" style={{ marginBottom: 8, padding: 12, textAlign: "left" }}>
-              <p style={{ marginTop: 0 }}>Exact alarm permission is off. Without it, Android may delay scheduled backups by several minutes during Doze.</p>
+              <p style={{ marginTop: 0 }}>Exact alarm permission is off. Using <strong>alarm-clock mode</strong> so scheduled backups still fire on time (shows an alarm icon). Grant Exact Alarm if you prefer no status bar icon.</p>
               <button
                 type="button"
                 className="btn btn-primary"
@@ -2373,18 +2462,41 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
               </button>
             </div>
           ) : null}
-          <button
-            type="button"
-            className="btn btn-primary"
-                        onClick={() => ((useAndroidFolders || supportsFsAccess) ? void runBackupAll(false) : void runPicked(pickedFiles))}
-            disabled={
-              busy ||
-              (useAndroidFolders || supportsFsAccess
-                ? !hasAnyFolder || !hasGrantedAny || missingFolderChat || (mode === "bot" ? !botConnected : !accountConnected)
-                : pickedFiles.length === 0 || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId))}
-          >
-            {busy ? <Spinner small /> : null} Trigger backup now
-          </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => ((useAndroidFolders || supportsFsAccess) ? void runBackupAll(false) : void runPicked(pickedFiles))}
+              disabled={
+                busy ||
+                (useAndroidFolders || supportsFsAccess
+                  ? !hasAnyFolder || !hasGrantedAny || missingFolderChat || (mode === "bot" ? !botConnected : !accountConnected)
+                  : pickedFiles.length === 0 || (mode === "bot" ? !botConnected || !botChat : !accountConnected || !backupChatId))}
+            >
+              {busy ? <Spinner small /> : null} Trigger backup now
+            </button>
+            {useAndroidFolders ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  const b = getAndroidBridge();
+                  try {
+                    if (b && typeof b.testScheduledBackupNow === "function") {
+                      b.testScheduledBackupNow();
+                      setMessage("Started background scheduled-backup test.");
+                      window.setTimeout(refreshScheduleDebug, 800);
+                    }
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+                disabled={busy}
+              >
+                Test background run
+              </button>
+            ) : null}
+          </div>
         </section>
       </main>
     </div>

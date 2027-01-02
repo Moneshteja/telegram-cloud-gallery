@@ -156,12 +156,13 @@ final class BackupWebViewHost {
                 if (webView == null) {
                     contextWrapper = new MutableContextWrapper(appCtx);
                     webView = createHardenedWebView(contextWrapper);
-                    currentMainFrameUrl = url;
-                    webView.loadUrl(url);
-                } else {
-                    currentMainFrameUrl = url;
-                    webView.loadUrl(url);
                 }
+                try {
+                    webView.onResume();
+                    webView.resumeTimers();
+                } catch (Exception ignored) { /* ignore */ }
+                currentMainFrameUrl = url;
+                webView.loadUrl(url);
             }
         });
     }
@@ -925,9 +926,31 @@ final class BackupWebViewHost {
         @JavascriptInterface
         public void notifyBackupIdle() {
             if (!isTrustedOrigin()) return;
+            // Do not kill a headless scheduled run during its initial hydration window while React loads folders/accounts.
+            if (BackupForegroundService.isInScheduledGraceWindow()) return;
             if (BackupForegroundService.isRunning() && !BackupForegroundService.isBackupActive()) {
                 BackupForegroundService.finish(appCtx, false, 0, 0, null);
             }
+        }
+
+        @JavascriptInterface
+        public void reportScheduledSkip(String reason) {
+            if (!isTrustedOrigin()) return;
+            String msg = (reason == null || reason.trim().isEmpty()) ? "Skipped" : reason.trim();
+            BackupForegroundService.finish(appCtx, false, 0, 0, msg);
+        }
+
+        @JavascriptInterface
+        public String getScheduleDebugInfo() {
+            if (!isTrustedOrigin()) return "{}";
+            return BackupAlarmReceiver.getScheduleDebugJson(appCtx);
+        }
+
+        @JavascriptInterface
+        public void testScheduledBackupNow() {
+            if (!isTrustedOrigin()) return;
+            BackupAlarmReceiver.setLastStatus(appCtx, "Test trigger started");
+            BackupForegroundService.startScheduled(appCtx);
         }
 
         @JavascriptInterface

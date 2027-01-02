@@ -43,11 +43,13 @@ public class BackupForegroundService extends Service {
 
     private static final long WAKELOCK_MAX_MS = 30L * 60L * 1000L; // 30 min safety cap
     private static final long SCHEDULED_STARTUP_WATCHDOG_MS = 90L * 1000L; // 90s to start uploading
+    private static final long SCHEDULED_HYDRATION_GRACE_MS = 20L * 1000L; // 20s grace for WebView/React hydration
     private static final long STALL_WATCHDOG_MS = 10L * 60L * 1000L; // 10 min without progress
     private static final long CANCEL_HARD_STOP_MS = 5L * 1000L; // 5s grace period for JS cancel
 
     private static volatile boolean running = false;
     private static volatile boolean backupActive = false;
+    private static volatile long scheduledStartedAt = 0L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
@@ -59,7 +61,7 @@ public class BackupForegroundService extends Service {
         public void run() {
             // Scheduled run never began uploading (e.g. offline, signed out, or no new files).
             if (!backupActive) {
-                finishAndStop(false, 0, 0, null);
+                finishAndStop(false, 0, 0, "Scheduled run stopped: no backup started within 90s");
             }
         }
     };
@@ -74,7 +76,7 @@ public class BackupForegroundService extends Service {
     private final Runnable cancelHardStop = new Runnable() {
         @Override
         public void run() {
-            finishAndStop(false, 0, 0, null);
+            finishAndStop(false, 0, 0, "Cancelled");
         }
     };
 
@@ -84,6 +86,11 @@ public class BackupForegroundService extends Service {
 
     public static boolean isBackupActive() {
         return backupActive;
+    }
+
+    public static boolean isInScheduledGraceWindow() {
+        long t = scheduledStartedAt;
+        return t > 0L && (System.currentTimeMillis() - t) < SCHEDULED_HYDRATION_GRACE_MS;
     }
 
     public static void startActive(Context ctx, int total, String current) {
@@ -163,6 +170,7 @@ public class BackupForegroundService extends Service {
             String current = intent.getStringExtra(EXTRA_CURRENT);
             scheduledLaunch = false;
             backupActive = true;
+            BackupAlarmReceiver.setLastStatus(this, "Uploading " + total + " file(s)");
             handler.removeCallbacks(startupWatchdog);
             handler.removeCallbacks(cancelHardStop);
             resetStallWatchdog();
@@ -173,6 +181,8 @@ public class BackupForegroundService extends Service {
             promoteForeground(buildProgressNotification("Backing up to Telegram", text, 0, total));
         } else if (ACTION_START_SCHEDULED.equals(action)) {
             scheduledLaunch = true;
+            scheduledStartedAt = System.currentTimeMillis();
+            BackupAlarmReceiver.setLastStatus(this, "Checking scheduled backup in background");
             acquireWakeLock();
             promoteForeground(buildProgressNotification("Scheduled backup", "Checking for new files…", 0, 0));
             handler.removeCallbacks(startupWatchdog);
@@ -198,6 +208,7 @@ public class BackupForegroundService extends Service {
                 if (nm != null) nm.notify(BACKUP_NOTIF_ID, n);
             }
         } else if (ACTION_CANCEL.equals(action)) {
+            BackupAlarmReceiver.setLastStatus(this, "Cancelled from notification");
             handler.removeCallbacks(startupWatchdog);
             handler.removeCallbacks(stallWatchdog);
             BackupWebViewHost.get(getApplicationContext()).requestCancelFromNative();
@@ -213,6 +224,12 @@ public class BackupForegroundService extends Service {
             int ok = intent.getIntExtra(EXTRA_OK, 0);
             int fail = intent.getIntExtra(EXTRA_FAIL, 0);
             String details = intent.getStringExtra(EXTRA_DETAILS);
+            if (showResult) {
+                BackupAlarmReceiver.setLastStatus(this, "Finished: " + ok + " sent, " + fail + " failed"
+                        + (details != null && !details.isEmpty() ? " (" + details + ")" : ""));
+            } else if (details != null && !details.isEmpty()) {
+                BackupAlarmReceiver.setLastStatus(this, details);
+            }
             finishAndStop(showResult, ok, fail, details);
         } else {
             // Unexpected/null intent: never linger idle.
@@ -235,6 +252,7 @@ public class BackupForegroundService extends Service {
 
     // Called on Android 15+ (API 35) when dataSync foreground service runtime quota is reached.
     public void onTimeout(int startId, int fgsType) {
+        BackupAlarmReceiver.setLastStatus(this, "Paused by Android dataSync timeout");
         finishAndStop(true, 0, 1, "Backup paused by system limit. Open app to resume.");
     }
 
@@ -249,6 +267,7 @@ public class BackupForegroundService extends Service {
         handler.removeCallbacks(cancelHardStop);
         backupActive = false;
         scheduledLaunch = false;
+        scheduledStartedAt = 0L;
         releaseWakeLock();
 
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);

@@ -64,12 +64,12 @@ jobs:
             APK_FILE="public/CloudGallery.apk"
           fi
           if [ -n "$APK_FILE" ]; then
-            if gh release view apk-v4.0 >/dev/null 2>&1; then
-              gh release upload apk-v4.0 "$APK_FILE" --clobber
+            if gh release view apk-v4.1 >/dev/null 2>&1; then
+              gh release upload apk-v4.1 "$APK_FILE" --clobber
             else
-              gh release create apk-v4.0 "$APK_FILE" \
-                --title "Telegram Cloud Gallery APK 4.0" \
-                --notes "APK 4.0 (versionCode 16): real dataSync Foreground Service while backing up only, automatic scheduled backups with BootReceiver, persistent SAF folder checks, and hardened WebView/JS bridge security. Uninstall older APKs signed with the previous key before installing."
+              gh release create apk-v4.1 "$APK_FILE" \
+                --title "Telegram Cloud Gallery APK 4.1" \
+                --notes "APK 4.1 (versionCode 17): fixes scheduled backup not firing on time (adds setAlarmClock exact fallback when Exact Alarm permission is off, fixes premature notifyBackupIdle race killing headless scheduled runs, resets daily latch when setting a new future time today, adds onResume/resumeTimers, and adds live schedule status diagnostics + Test background run button)."
             fi
           else
             echo "No APK available; skipping release upload."

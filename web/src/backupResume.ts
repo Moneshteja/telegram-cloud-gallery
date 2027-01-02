@@ -123,43 +123,91 @@ function idbDelete(key: string): void {
     .catch(() => { /* ignore */ });
 }
 
-export async function hydrateResumes(): Promise<void> {
-  if (!idbAvailable()) return;
+function getNativeResumeBridge(): {
+  getResumeJournal?: () => string;
+  setResumeJournal?: (json: string) => boolean;
+  clearResumeJournal?: () => void;
+} | null {
+  if (typeof window === "undefined") return null;
+  const b = (window as any).AndroidGallery;
+  if (b && typeof b.getResumeJournal === "function" && typeof b.setResumeJournal === "function") return b;
+  return null;
+}
+
+function readNativeMap(): Record<string, any> {
+  const b = getNativeResumeBridge();
+  if (!b || !b.getResumeJournal) return {};
   try {
-    const db = await openUploadDb();
-    const rows = await new Promise<{ key: string; record: ResumeRecord }[]>((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, "readonly");
-      const req = tx.objectStore(IDB_STORE).getAll();
-      req.onsuccess = () => {
-        const list = Array.isArray(req.result) ? req.result : [];
-        resolve(list as { key: string; record: ResumeRecord }[]);
-      };
-      req.onerror = () => reject(req.error);
-    });
-    if (!rows.length) return;
-    const raw = localStorage.getItem(STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : {};
-    const target: Record<string, any> = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    let changed = false;
-    const now = Date.now();
-    for (const row of rows) {
-      if (!row || !isSafeKey(row.key) || !row.record || typeof row.record !== "object") continue;
-      if (typeof row.record.updatedAt !== "number" || now - row.record.updatedAt > MAX_AGE_MS) {
-        idbDelete(row.key);
-        continue;
-      }
-      const existing = Object.prototype.hasOwnProperty.call(target, row.key) ? target[row.key] : null;
-      if (!existing || (existing.updatedAt || 0) < row.record.updatedAt) {
-        target[row.key] = row.record;
-        changed = true;
-      }
-    }
-    if (changed) {
-      prune(target);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(target));
+    const raw = b.getResumeJournal();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeNativeMap(map: Record<string, any>): void {
+  const b = getNativeResumeBridge();
+  if (!b) return;
+  try {
+    if (Object.keys(map).length === 0) {
+      b.clearResumeJournal?.();
+    } else {
+      b.setResumeJournal?.(JSON.stringify(map));
     }
   } catch {
     /* ignore */
+  }
+}
+
+export async function hydrateResumes(): Promise<void> {
+  let target: Record<string, any> = readMap();
+  let changed = false;
+  const now = Date.now();
+
+  const mergeEntry = (key: string, rec: any) => {
+    if (!isSafeKey(key) || !rec || typeof rec !== "object") return;
+    if (typeof rec.updatedAt !== "number" || now - rec.updatedAt > MAX_AGE_MS) {
+      idbDelete(key);
+      return;
+    }
+    const existing = Object.prototype.hasOwnProperty.call(target, key) ? target[key] : null;
+    if (!existing || (existing.updatedAt || 0) < rec.updatedAt) {
+      target[key] = rec;
+      changed = true;
+    }
+  };
+
+  // First merge synchronous native Android SharedPreferences journal (survives instant SIGKILL/OOM).
+  const nativeMap = readNativeMap();
+  for (const k of Object.keys(nativeMap)) {
+    mergeEntry(k, nativeMap[k]);
+  }
+
+  // Then merge IndexedDB mirror if available.
+  if (idbAvailable()) {
+    try {
+      const db = await openUploadDb();
+      const rows = await new Promise<{ key: string; record: ResumeRecord }[]>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).getAll();
+        req.onsuccess = () => {
+          const list = Array.isArray(req.result) ? req.result : [];
+          resolve(list as { key: string; record: ResumeRecord }[]);
+        };
+        req.onerror = () => reject(req.error);
+      });
+      for (const row of rows) {
+        if (row) mergeEntry(row.key, row.record);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (changed) {
+    saveMap(target);
   }
 }
 
@@ -187,6 +235,8 @@ function saveMap(map: Record<string, any>): void {
   } catch {
     /* ignore quota errors */
   }
+  // Synchronous native commit on Android so an abrupt process kill never loses progress.
+  writeNativeMap(map);
 }
 
 function clearLegacyKey(key: string): void {

@@ -2,7 +2,7 @@
 // Serves account videos to the page as byte ranges (HTTP Range).
 // The page supplies bytes from Telegram on demand, so the browser can play,
 // buffer ahead and seek like a normal video URL, without downloading the whole file.
-const STREAM_VERSION = 4;
+const STREAM_VERSION = 5;
 // The app can live under a path (for example /telegram-cloud-gallery/ on GitHub Pages),
 // so the stream path is built from the worker scope, not from the site root.
 function streamPrefix() {
@@ -108,13 +108,28 @@ async function handleStream(event, url) {
   if (total > 0 && (end < 0 || end >= total)) end = total - 1;
   const length = end >= start ? end - start + 1 : null;
 
-  const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  const client = clients.find((c) => c.id === event.clientId) || clients[0];
+  let clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  if (!clients.length) {
+    await new Promise((r) => setTimeout(r, 100));
+    clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  }
+  const client =
+    clients.find((c) => c.id === event.clientId) ||
+    clients.find((c) => c.url && c.url.startsWith(self.registration.scope)) ||
+    clients[0];
   if (!client) return new Response("No page can load this video.", { status: 503 });
 
   const channel = new MessageChannel();
   let controller = null;
   let closed = false;
+  const closePort = () => {
+    try {
+      channel.port1.onmessage = null;
+      channel.port1.close();
+    } catch {
+      /* ignore */
+    }
+  };
 
   // The page sends one chunk for each pull, so the browser controls how much is fetched.
   const stream = new ReadableStream({
@@ -128,9 +143,11 @@ async function handleStream(event, url) {
             controller.enqueue(new Uint8Array(data.buffer));
           } else if (data.type === "done") {
             closed = true;
+            closePort();
             controller.close();
           } else if (data.type === "error") {
             closed = true;
+            closePort();
             controller.error(new Error(data.message || "Could not load this video."));
           }
         } catch {
@@ -155,6 +172,7 @@ async function handleStream(event, url) {
       } catch {
         /* ignore */
       }
+      closePort();
     },
   });
 

@@ -1185,6 +1185,29 @@ async function serveStreamRange(
   let fileParts: { id: number; file: StreamFile | null; size: number }[] = [];
   let lastAbort: AbortController | null = null;
   let currentPart: { key: string; bytes: Uint8Array } | null = null;
+  let lastProgressEmitAt = 0;
+
+  function emitStreamProgress(loadedBytes: number, force = false): void {
+    if (typeof window === "undefined") return;
+    const now = Date.now();
+    if (!force && now - lastProgressEmitAt < 300) return;
+    lastProgressEmitAt = now;
+    try {
+      window.dispatchEvent(new CustomEvent("cg-stream-progress", {
+        detail: {
+          accountId,
+          chatId: compositeChatId,
+          messageId,
+          start,
+          pos: start + loadedBytes,
+          loaded: loadedBytes,
+          total: totalSize > 0 ? totalSize : null,
+        },
+      }));
+    } catch {
+      /* ignore */
+    }
+  }
 
   startStreamPing();
 
@@ -1203,8 +1226,8 @@ async function serveStreamRange(
       : 512 * 1024;
   const startLead = Math.max(STREAM_MIN_LEAD, chunkSize * 2);
   const capAhead = bps > 0 ? Math.floor(Math.max(bps, 128 * 1024) * STREAM_CAP_SECONDS) : null;
-  const STREAM_REQUEST_TIMEOUT_MS = 15000;
-  const STREAM_MAX_ATTEMPTS = 3;
+  const STREAM_REQUEST_TIMEOUT_MS = 25000;
+  const STREAM_MAX_ATTEMPTS = 4;
   const STREAM_RETRY_PAUSE_MS = 700;
 
   function allowedEnd(): number {
@@ -1260,6 +1283,15 @@ async function serveStreamRange(
     const message = e instanceof Error ? e.message : "Could not load this video.";
     streamErrors.set(key, message);
     console.warn("CG stream: range failed.", start, sent, message);
+    try {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("cg-stream-error", {
+          detail: { accountId, chatId: compositeChatId, messageId, message },
+        }));
+      }
+    } catch {
+      /* ignore */
+    }
     stop({ type: "error", message });
   }
 
@@ -1327,7 +1359,7 @@ async function serveStreamRange(
     return null;
   }
 
-  function fetchPart(info: { seg: number; localChunk: number; cacheKey: string }, isPrefetch = false): Promise<Uint8Array> {
+  function fetchPart(info: { seg: number; localChunk: number; cacheKey: string }): Promise<Uint8Array> {
     const cacheKey = info.cacheKey;
     const cached = getCachedPart(cacheKey);
     if (cached) return Promise.resolve(cached);
@@ -1335,14 +1367,15 @@ async function serveStreamRange(
     if (existing) return existing;
     if (!client) return Promise.reject(new Error("This video is not available anymore."));
     const origin = info.localChunk * STREAM_PART_SIZE;
+    // IMPORTANT: Never tie a shared inflight download to one range request's `stopped` flag or abort controller.
+    // On Android WebView, `<video>` routinely cancels an initial probe range (`bytes=0-`) and immediately opens
+    // a new range at the same chunk; aborting the shared task would fail the new live request.
     const task = (async (): Promise<Uint8Array> => {
       let lastError: unknown = null;
       for (let attempt = 1; attempt <= STREAM_MAX_ATTEMPTS; attempt++) {
-        if (stopped) throw new Error("The video stream was closed.");
         const partFile = splitMode ? fileParts[info.seg]?.file : file;
         if (!partFile) throw new Error("This video is not available anymore.");
         const abort = new AbortController();
-        if (!isPrefetch) lastAbort = abort;
         const timer = window.setTimeout(() => {
           try {
             abort.abort();
@@ -1361,8 +1394,6 @@ async function serveStreamRange(
             abort.signal,
           );
           window.clearTimeout(timer);
-          if (!isPrefetch && lastAbort === abort) lastAbort = null;
-          if (stopped) throw new Error("The video stream was closed.");
           const bytes = res && res.bytes ? res.bytes : null;
           if (!bytes || !bytes.length) throw new Error("Telegram returned no data for this part.");
           const part = new Uint8Array(bytes.length);
@@ -1371,8 +1402,6 @@ async function serveStreamRange(
           return part;
         } catch (e) {
           window.clearTimeout(timer);
-          if (!isPrefetch && lastAbort === abort) lastAbort = null;
-          if (stopped) throw e;
           lastError = e;
           const errorMessage = String((e as any)?.errorMessage || (e instanceof Error ? e.message : e) || "");
           const newDc = Number((e as any)?.newDc || 0);
@@ -1388,9 +1417,7 @@ async function serveStreamRange(
             else await reloadMessage();
             continue;
           }
-          if (!isPrefetch) {
-            console.warn("CG stream: part failed", { seg: info.seg, localChunk: info.localChunk, attempt, error: errorMessage });
-          }
+          console.warn("CG stream: part failed", { seg: info.seg, localChunk: info.localChunk, attempt, error: errorMessage });
           if (attempt < STREAM_MAX_ATTEMPTS) {
             await new Promise((resolve) => window.setTimeout(resolve, STREAM_RETRY_PAUSE_MS * attempt));
           }
@@ -1406,19 +1433,21 @@ async function serveStreamRange(
     return task;
   }
 
-  // Prefetch the next STREAM_PREFETCH_AHEAD chunks in parallel so Telegram's
-  // multiple download sessions stay busy and 4 GB split videos do not stall.
+  // Prefetch ahead while avoiding saturating Telegram slots during initial MP4 probes / moov seeks.
   function prefetchAhead(curPos: number, curInfo: { seg: number; localChunk: number; offsetInChunk: number }, limit: number): void {
     if (stopped) return;
+    const effectiveLimit = Math.min(limit, rangeEnd);
+    if (rangeEnd - start <= STREAM_PART_SIZE) return;
     const curRemaining = splitMode
       ? Math.min(
           STREAM_PART_SIZE - curInfo.offsetInChunk,
           Math.max(1, (fileParts[curInfo.seg]?.size || STREAM_PART_SIZE) - curInfo.localChunk * STREAM_PART_SIZE - curInfo.offsetInChunk),
         )
       : STREAM_PART_SIZE - curInfo.offsetInChunk;
+    const steps = start === 0 && sent === 0 ? 2 : STREAM_PREFETCH_AHEAD;
     let cursor = curPos + curRemaining;
-    for (let step = 0; step < STREAM_PREFETCH_AHEAD; step += 1) {
-      if (cursor >= limit) break;
+    for (let step = 0; step < steps; step += 1) {
+      if (cursor >= effectiveLimit) break;
       let nextInfo: { seg: number; localChunk: number; cacheKey: string; offsetInChunk: number } | null;
       if (splitMode) {
         nextInfo = locateChunk(cursor);
@@ -1433,7 +1462,7 @@ async function serveStreamRange(
       }
       if (!nextInfo) break;
       if (!streamPartCache.has(nextInfo.cacheKey) && !streamPartInflight.has(nextInfo.cacheKey)) {
-        void fetchPart(nextInfo, true).catch(() => {});
+        void fetchPart(nextInfo).catch(() => {});
       }
       // Advance past this chunk (handles split segment sizes that are not exact multiples of 512 KB).
       if (splitMode) {
@@ -1476,12 +1505,13 @@ async function serveStreamRange(
             offsetInChunk: pos - partIndex * STREAM_PART_SIZE,
           };
         }
-        prefetchAhead(pos, info, limit);
         if (!currentPart || currentPart.key !== info.cacheKey) {
+          emitStreamProgress(sent);
           const part = await fetchPart(info);
           if (stopped) return;
           currentPart = { key: info.cacheKey, bytes: part };
         }
+        prefetchAhead(pos, info, limit);
         const offsetInPart = info.offsetInChunk;
         if (offsetInPart >= currentPart.bytes.length) {
           // Normal video: the old code closes the stream here.
@@ -1504,6 +1534,7 @@ async function serveStreamRange(
         out.set(currentPart.bytes.subarray(offsetInPart, offsetInPart + take));
         sent += take;
         allowance -= 1;
+        emitStreamProgress(sent, sent === take);
         try {
           port.postMessage({ type: "chunk", buffer: out.buffer }, [out.buffer]);
         } catch {
@@ -2397,10 +2428,12 @@ export function setPriorityChatId(chatId: string | null): void {
   priorityChatId = chatId;
 }
 
-const BIG_UPLOAD_THRESHOLD = 50 * 1024 * 1024;
+const BIG_UPLOAD_THRESHOLD = 10 * 1024 * 1024;
 
 // Send one file (a whole file or one part) to a chat. Small files use sendFile.
-// Large files upload in 512 KB pieces, so the whole file is not held in memory.
+// Large files (> 10 MB) upload in 512 KB pieces with resumable checkpointing.
+// When readSlice is provided (Android SAF range bridge), parts are read on demand from disk
+// without ever loading the whole file into WebView RAM.
 async function sendAccountFileWithProgress(
   c: TelegramClient,
   entity: any,
@@ -2409,12 +2442,20 @@ async function sendAccountFileWithProgress(
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal,
   resume?: { key: string; record: backupResume.ResumeRecord; partIndex?: number },
+  readSliceOverride?: (offset: number, length: number) => Promise<Uint8Array>,
+  explicitSize?: number,
 ): Promise<void> {
   if (signal?.aborted) throw new Error("Cancelled.");
-  const size = file.size;
+  const size = typeof explicitSize === "number" && explicitSize >= 0 ? explicitSize : file.size;
+  const displayName = file.name || "file";
   if (size <= BIG_UPLOAD_THRESHOLD) {
+    let uploadFile: File = file;
+    if (readSliceOverride && file.size === 0 && size > 0) {
+      const data = await readSliceOverride(0, size);
+      uploadFile = new File([data as BlobPart], displayName, { type: file.type || "" });
+    }
     await c.sendFile(entity, {
-      file,
+      file: uploadFile,
       forceDocument: true,
       caption,
       progressCallback: (p: number) => onProgress?.(Math.min(size, p * size), size),
@@ -2433,7 +2474,12 @@ async function sendAccountFileWithProgress(
     /* keep the default */
   }
   const totalParts = Math.max(1, Math.ceil(size / partSize));
-  const readSlice = async (offset: number, length: number) => Buffer.from(await file.slice(offset, offset + length).arrayBuffer());
+  const readSlice = readSliceOverride
+    ? async (offset: number, length: number) => {
+        const u8 = await readSliceOverride(offset, length);
+        return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+      }
+    : async (offset: number, length: number) => Buffer.from(await file.slice(offset, offset + length).arrayBuffer());
   const partIndex = resume?.partIndex ?? 0;
 
   // Resume support: reuse the same fileId and already-uploaded 512 KB parts if they match this exact part.
@@ -2457,14 +2503,16 @@ async function sendAccountFileWithProgress(
     onProgress?.(0, size);
   }
 
-  // Persist helper: throttled write during normal upload (every 2.5s), synchronous flush on hide/crash/error.
+  // Persist helper: flush every 1s to localStorage + synchronous Android SharedPreferences,
+  // and immediately on the first completed part, error, cancel, hide, or finish.
   let lastPersist = 0;
   let lastIdbFlush = 0;
+  let savedAnyPart = doneParts > 0;
   const writeUploadNow = (forceIdb = true) => {
     if (!resume) return;
     const now = Date.now();
     lastPersist = now;
-    const flushIdb = forceIdb || now - lastIdbFlush >= 5000;
+    const flushIdb = forceIdb || now - lastIdbFlush >= 4000;
     if (flushIdb) lastIdbFlush = now;
     resume.record.upload = {
       fileId: String(fileId),
@@ -2479,7 +2527,12 @@ async function sendAccountFileWithProgress(
   };
   const persistUpload = () => {
     if (!resume) return;
-    if (Date.now() - lastPersist < 2500) return;
+    if (!savedAnyPart) {
+      savedAnyPart = true;
+      writeUploadNow(true);
+      return;
+    }
+    if (Date.now() - lastPersist < 1000) return;
     writeUploadNow(false);
   };
 
@@ -2552,7 +2605,7 @@ async function sendAccountFileWithProgress(
       // Force a final persist with all bits.
       writeUploadNow(true);
 
-      const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: file.name || "file" });
+      const input = new Api.InputFileBig({ id: fileId, parts: uploader.partCount, name: displayName });
       try {
         rememberUpload(input, {
           fileId,
@@ -2567,7 +2620,7 @@ async function sendAccountFileWithProgress(
         /* only needed for a retry after a file move */
       }
       const peer = await raw.getInputEntity(entity);
-      const attrs = utils.getAttributes(file as any, {
+      const attrs = utils.getAttributes(displayName as any, {
         attributes: null,
         mimeType: undefined,
         forceDocument: true,
@@ -2600,6 +2653,7 @@ async function sendAccountFileWithProgress(
           fileId = helpers.generateRandomLong(true);
           bits = backupResume.newBits(totalParts);
           doneParts = 0;
+          savedAnyPart = false;
           if (resume) {
             resume.record.upload = null;
             backupResume.writeResume(resume.key, resume.record);
@@ -2631,6 +2685,8 @@ export async function sendBackupFile(
   onProgress?: (loaded: number, total: number) => void,
   signal?: AbortSignal,
   resumeKey?: string,
+  readSlice?: (offset: number, length: number) => Promise<Uint8Array>,
+  explicitSize?: number,
 ): Promise<void> {
   if (signal?.aborted) throw new Error("Cancelled.");
   const derived = chatId.includes(":") ? chatId.split(":")[0] : null;
@@ -2640,7 +2696,7 @@ export async function sendBackupFile(
   const c = await ensureClient(acc);
   const rawChatId = chatId.includes(":") ? chatId.split(":").slice(1).join(":") : chatId;
   const entity = await resolveEntity(acc, rawChatId);
-  const total = file.size;
+  const total = typeof explicitSize === "number" && explicitSize >= 0 ? explicitSize : file.size;
   const displayName = file.name || "file";
   // Resume journal for this file.
   const rKey = resumeKey || null;
@@ -2650,13 +2706,14 @@ export async function sendBackupFile(
   }
   // Normal single file (no split).
   if (total <= ACCOUNT_PART_SIZE) {
-    onProgress?.(0, total);
+    const initialDone = rec && !rec.split ? backupResume.computeUploadedBytes(rec) : 0;
+    onProgress?.(initialDone, total);
     const baseRec: backupResume.ResumeRecord = rec && !rec.split
       ? { ...rec, fileName: displayName, totalSize: total }
       : { version: 1, updatedAt: Date.now(), mode: "account", chatId, accountId: accountId || null, fileName: displayName, totalSize: total, uploadedBytes: 0, split: null, partsDone: 0, upload: null };
     const resumeObj = rKey ? { key: rKey, record: baseRec, partIndex: 0 } : undefined;
     if (resumeObj && !rec) backupResume.writeResume(rKey!, resumeObj.record);
-    await sendAccountFileWithProgress(c, entity, file, displayName, onProgress, signal, resumeObj);
+    await sendAccountFileWithProgress(c, entity, file, displayName, onProgress, signal, resumeObj, readSlice, total);
     if (rKey) backupResume.clearResume(rKey);
     return;
   }
@@ -2698,8 +2755,14 @@ export async function sendBackupFile(
     if (signal?.aborted) throw new Error("Cancelled.");
     const start = i * ACCOUNT_PART_SIZE;
     const end = Math.min(total, start + ACCOUNT_PART_SIZE);
+    const partLen = end - start;
     const partName = partFileName(displayName, i, count);
-    const part = new File([file.slice(start, end)], partName, { type: mime });
+    const partStub = readSlice
+      ? new File([], partName, { type: mime })
+      : new File([file.slice(start, end)], partName, { type: mime });
+    const partReadSlice = readSlice
+      ? (offset: number, length: number) => readSlice(start + offset, length)
+      : undefined;
     const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: ACCOUNT_PART_SIZE, mime, name: displayName });
     // Keep rec.upload when resuming this exact split part; only reset if it belongs to a different part.
     if (rec.upload && rec.upload.partIndex !== undefined && rec.upload.partIndex !== i) {
@@ -2709,11 +2772,13 @@ export async function sendBackupFile(
     await sendAccountFileWithProgress(
       c,
       entity,
-      part,
+      partStub,
       marker,
       (loaded) => onProgress?.(Math.min(total, start + loaded), total),
       signal,
       rKey ? { key: rKey, record: rec, partIndex: i } : undefined,
+      partReadSlice,
+      partLen,
     );
     if (signal?.aborted) throw new Error("Cancelled.");
     rec.partsDone = i + 1;

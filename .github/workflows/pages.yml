@@ -64,12 +64,12 @@ jobs:
             APK_FILE="public/CloudGallery.apk"
           fi
           if [ -n "$APK_FILE" ]; then
-            if gh release view apk-v4.2 >/dev/null 2>&1; then
-              gh release upload apk-v4.2 "$APK_FILE" --clobber
+            if gh release view apk-v4.3 >/dev/null 2>&1; then
+              gh release upload apk-v4.3 "$APK_FILE" --clobber
             else
-              gh release create apk-v4.2 "$APK_FILE" \
-                --title "Telegram Cloud Gallery APK 4.2" \
-                --notes "APK 4.2 (versionCode 18): fixes UI freeze/hang during manual and scheduled backups (async background-thread folder scan with cycle/depth/file limits, non-blocking 256 KB chunked reads with live progress, direct throttled foreground notification updates instead of startService spam, fast SAF prefix check, try/catch FGS guards, and WebView JS error logging into Last status)."
+              gh release create apk-v4.3 "$APK_FILE" \
+                --title "Telegram Cloud Gallery APK 4.3" \
+                --notes "APK 4.3 (versionCode 19): fixes Android video streaming & playback (ServiceWorkerWebSettings config, autoplay enabled, decoupled inflight chunk cancellation race, MOOV/seek prefetch fix, live buffering progress, MediaError diagnostics, native player fallback with aspect-ratio & surface re-attach) and adds true resumable backups on Android (synchronous SharedPreferences resume journal surviving instant kills, seekable SAF range reads skipping uploaded parts with ~3 MB RAM, 10 MB resumable threshold, 1s checkpoints, resume-aware progress bar)."
             fi
           else
             echo "No APK available; skipping release upload."

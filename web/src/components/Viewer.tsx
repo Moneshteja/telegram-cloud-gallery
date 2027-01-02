@@ -363,64 +363,18 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
   async function playInNativePlayer() {
     const G = (window as any).AndroidGallery;
     if (!G || typeof G.beginNativeVideo !== "function" || !fileUrl) {
-      setNotice("Native audio-track playback is not available here.");
+      setNotice("Native playback is not available here.");
       return;
     }
     if (nativeVideoSaving) return;
     setNativeVideoSaving(true);
-    setNotice("Downloading the full video for native playback…");
+    setNotice("Downloading video for the native player…");
     let nativeId: string | null = null;
     try {
-      // The video stream caps how far ahead it sends based on playback position.
-      // Lift that cap while we download the whole file, then restore the position.
       const v = videoRef.current;
       const savedPlayback = v ? v.currentTime : 0;
-      // Set the guard first, so the 500 ms interval / onTimeUpdate cannot reset
-      // the cap before the lift happens. Then force the cap up to the whole file.
       nativeDownloadingRef.current = true;
       setPlaybackTime(1e9, true);
-      let u8: Uint8Array;
-      try {
-        const startedAt = Date.now();
-        console.log("[nativeAudio] fetch start", fileUrl);
-        const res = await fetch(fileUrl);
-        console.log("[nativeAudio] fetch response", res.status, res.headers.get("content-length"));
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        // Read the body as a stream so progress is visible on screen and a stall
-        // is obvious (the byte count stops moving).
-        const reader = res.body ? res.body.getReader() : null;
-        const parts: Uint8Array[] = [];
-        let received = 0;
-        let lastNoticeAt = 0;
-        if (reader) {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              parts.push(value);
-              received += value.byteLength;
-              const now = Date.now();
-              if (now - lastNoticeAt > 400) {
-                lastNoticeAt = now;
-                setNotice(`Downloading… ${received} bytes (${Math.round((now - startedAt) / 1000)}s)`);
-              }
-            }
-          }
-        } else {
-          const buf = await res.arrayBuffer();
-          parts.push(new Uint8Array(buf));
-          received = buf.byteLength;
-        }
-        const out = new Uint8Array(received);
-        let off = 0;
-        for (const p of parts) { out.set(p, off); off += p.byteLength; }
-        u8 = out;
-        console.log("[nativeAudio] fetch done", u8.length, "bytes in", Date.now() - startedAt, "ms");
-      } finally {
-        nativeDownloadingRef.current = false;
-        setPlaybackTime(savedPlayback || 0, true);
-      }
-      if (u8.length === 0) throw new Error("Telegram returned an empty file.");
       const id = G.beginNativeVideo(fileNameOf(item), item.mime || "video/mp4");
       if (typeof id === "string" && id.indexOf("ERR:") === 0) throw new Error(id.slice(4));
       nativeId = String(id);
@@ -432,15 +386,54 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
         }
         return btoa(s);
       };
-      const CHUNK = 1024 * 1024;
-      for (let i = 0; i < u8.length; i += CHUNK) {
-        const chunk = u8.subarray(i, Math.min(i + CHUNK, u8.length));
-        const w = G.writeNativeVideoChunk(id, toB64(chunk));
-        if (w) throw new Error(String(w));
+      const writeBytes = async (u8: Uint8Array) => {
+        const CHUNK = 512 * 1024;
+        for (let i = 0; i < u8.length; i += CHUNK) {
+          const slice = u8.subarray(i, Math.min(i + CHUNK, u8.length));
+          const w = G.writeNativeVideoChunk(nativeId, toB64(slice));
+          if (w) throw new Error(String(w));
+          if (u8.length > CHUNK) await new Promise((r) => setTimeout(r, 0));
+        }
+      };
+      try {
+        const startedAt = Date.now();
+        const res = await fetch(fileUrl);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const total = Number(res.headers.get("content-length") || item.size || 0) || 0;
+        const reader = res.body ? res.body.getReader() : null;
+        let received = 0;
+        let lastNoticeAt = 0;
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              await writeBytes(value);
+              received += value.byteLength;
+              const now = Date.now();
+              if (now - lastNoticeAt > 350) {
+                lastNoticeAt = now;
+                const mb = (received / (1024 * 1024)).toFixed(1);
+                const pct = total > 0 ? ` (${Math.min(100, Math.round((received / total) * 100))}%)` : "";
+                setNotice(`Downloading for native player… ${mb} MB${pct} · ${Math.round((now - startedAt) / 1000)}s`);
+              }
+              await new Promise((r) => setTimeout(r, 0));
+            }
+          }
+        } else {
+          const buf = new Uint8Array(await res.arrayBuffer());
+          received = buf.byteLength;
+          await writeBytes(buf);
+        }
+        if (received === 0) throw new Error("Telegram returned an empty file.");
+      } finally {
+        nativeDownloadingRef.current = false;
+        setPlaybackTime(savedPlayback || 0, true);
       }
-      const e = G.endNativeVideo(id);
+      const e = G.endNativeVideo(nativeId);
       if (e) throw new Error(String(e));
-      setNotice("Opening the native player (audio tracks available there).");
+      nativeId = null;
+      setNotice("Opening the native player…");
     } catch (e) {
       if (nativeId) { try { G.abortNativeVideo(nativeId); } catch { /* ignore */ } }
       setNotice(e instanceof Error ? e.message : "Could not open the native player.");
@@ -691,13 +684,38 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     return () => window.clearInterval(timer);
   }, [item]);
 
+  // Track live stream progress & errors emitted by account.ts during Service Worker video streaming.
+  useEffect(() => {
+    if (!item || item.kind !== "video") return;
+    const onStreamProgress = (ev: Event) => {
+      const d = (ev as CustomEvent<any>).detail;
+      if (!d || Number(d.messageId) !== item.messageId) return;
+      if (d.chatId && item.chatId && String(d.chatId) !== String(item.chatId)) return;
+      const loadedVal = Math.max(0, Number(d.pos ?? d.loaded ?? 0) || 0);
+      const totalVal = typeof d.total === "number" && d.total > 0 ? d.total : (item.size || null);
+      setProgress({ loaded: loadedVal, total: totalVal });
+    };
+    const onStreamError = (ev: Event) => {
+      const d = (ev as CustomEvent<any>).detail;
+      if (!d || Number(d.messageId) !== item.messageId) return;
+      if (d.chatId && item.chatId && String(d.chatId) !== String(item.chatId)) return;
+      setMediaError(String(d.message || "The video could not be loaded."));
+    };
+    window.addEventListener("cg-stream-progress", onStreamProgress);
+    window.addEventListener("cg-stream-error", onStreamError);
+    return () => {
+      window.removeEventListener("cg-stream-progress", onStreamProgress);
+      window.removeEventListener("cg-stream-error", onStreamError);
+    };
+  }, [item]);
+
   // If the first picture of a video never arrives, say so instead of spinning forever.
-  // Download progress restarts the wait, so a slow full download is not cut off.
+  // Download/stream progress restarts the wait, so an active slow buffer is not cut off.
   useEffect(() => {
     if (!item || item.kind !== "video" || loaded || mediaError) return;
     const timer = window.setTimeout(() => {
       setMediaError("The video did not start in time. Telegram may be slow. Try again.");
-    }, 30000);
+    }, 35000);
     return () => window.clearTimeout(timer);
   }, [item, loaded, mediaError, progress]);
 
@@ -934,11 +952,20 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
     item.size ? formatSize(item.size) : null,
     `Message #${item.messageId}`,
   ].filter(Boolean);
+  const isStreamingUrl = !!fileUrl && fileUrl.includes("__tgstream/video");
   const progressText =
-    progress && item.kind === "video"
-      ? progress.total && progress.total > 0
-        ? `Loading the full video… ${Math.min(100, Math.round((progress.loaded / progress.total) * 100))}%`
-        : "Loading the full video…"
+    item.kind === "video"
+      ? progress
+        ? isStreamingUrl
+          ? progress.total && progress.total > 0
+            ? `Buffering video… ${(progress.loaded / (1024 * 1024)).toFixed(1)} MB (${Math.min(100, Math.round((progress.loaded / progress.total) * 100))}%)`
+            : `Buffering video… ${(progress.loaded / (1024 * 1024)).toFixed(1)} MB`
+          : progress.total && progress.total > 0
+            ? `Loading the full video… ${Math.min(100, Math.round((progress.loaded / progress.total) * 100))}%`
+            : "Loading the full video…"
+        : isStreamingUrl
+          ? "Starting video stream…"
+          : null
       : null;
 
   return (
@@ -978,9 +1005,21 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
             <div className="viewer-error">
               Could not load this file from Telegram.
               <span>{mediaError}</span>
-              <button type="button" className="btn btn-secondary viewer-retry" onClick={() => setReloadKey((k) => k + 1)}>
-                Try again
-              </button>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                <button type="button" className="btn btn-secondary viewer-retry" onClick={() => setReloadKey((k) => k + 1)}>
+                  Try again
+                </button>
+                {item.kind === "video" && fileUrl && (window as any).AndroidGallery?.beginNativeVideo ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary viewer-retry"
+                    disabled={nativeVideoSaving}
+                    onClick={() => void playInNativePlayer()}
+                  >
+                    {nativeVideoSaving ? "Downloading…" : "Open in native player"}
+                  </button>
+                ) : null}
+              </div>
             </div>
           ) : fileUrl ? (
             item.kind === "photo" ? (
@@ -1028,7 +1067,7 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                     className={loaded ? "viewer-media show" : "viewer-media"}
                     src={fileUrl}
                     playsInline
-                    preload="metadata"
+                    preload="auto"
                     loop={loop}
                     style={{
                       transform: viewMode === "custom" ? `scale(${zoom})` : "scale(1)",
@@ -1050,9 +1089,13 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       }
                       const resumeAt = resumeTimeRef.current;
                       resumeTimeRef.current = 0;
-                      if (v && resumeAt > 0) {
-                        try { v.currentTime = resumeAt; } catch { /* ignore */ }
-                        setPlaybackTime(resumeAt);
+                      if (v && resumeAt > 0 && (!Number.isFinite(v.duration) || v.duration <= 0 || resumeAt < v.duration - 1)) {
+                        window.setTimeout(() => {
+                          if (videoRef.current === v) {
+                            try { v.currentTime = resumeAt; } catch { /* ignore */ }
+                            setPlaybackTime(resumeAt);
+                          }
+                        }, 0);
                       }
                       syncPlayhead();
                     }}
@@ -1095,7 +1138,25 @@ export default function Viewer({ items, index, onClose, onNavigate, onNeedMore }
                       if (v && !v.ended && v.currentTime > 0.5) savePosition(item, v.currentTime, true);
                     }}
                     onEnded={() => { savePosition(item, null, true); setPlaying(false); setShowControls(true); }}
-                    onError={() => setMediaError(backend.streamError?.(item) || "The video could not be loaded.")}
+                    onError={() => {
+                      const streamMsg = backend.streamError?.(item);
+                      if (streamMsg) {
+                        setMediaError(streamMsg);
+                        return;
+                      }
+                      const me = videoRef.current?.error;
+                      if (me) {
+                        const codeMap: Record<number, string> = {
+                          1: "Playback aborted.",
+                          2: "Network error while streaming the video.",
+                          3: "Video could not be decoded in WebView (try Open in native player).",
+                          4: "Video format or stream is not supported in WebView (try Open in native player).",
+                        };
+                        setMediaError(codeMap[me.code] || me.message || `Video error (code ${me.code}).`);
+                      } else {
+                        setMediaError("The video could not be loaded.");
+                      }
+                    }}
                   />
                 </div>
 

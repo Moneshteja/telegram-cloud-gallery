@@ -1211,9 +1211,91 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     return new File(parts, entry.name || "file", { type: entry.mime || "" });
   }
 
+  function decodeBase64ToU8(b64: string): Uint8Array {
+    const bin = atob(b64);
+    const len = bin.length;
+    const u8 = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+
+  function openAndroidLazyReader(
+    b: any,
+    folderId: string,
+    entry: AndroidFile,
+  ): { size: number; readSlice: (offset: number, length: number) => Promise<Uint8Array>; close: () => void } | null {
+    if (
+      typeof b.beginBackupRange !== "function" ||
+      typeof b.readBackupRangeAt !== "function" ||
+      typeof b.endBackupRange !== "function"
+    ) {
+      return null;
+    }
+    const raw = b.beginBackupRange(folderId, entry.docId);
+    if (typeof raw !== "string" || raw.indexOf("ERR:") === 0) return null;
+    let parsed: { id?: string; size?: number };
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed.id !== "string" || !parsed.id) return null;
+    const rangeId = parsed.id;
+    const size = typeof parsed.size === "number" && parsed.size >= 0 ? parsed.size : Number(entry.size) || 0;
+    let closed = false;
+    const readSlice = async (offset: number, length: number): Promise<Uint8Array> => {
+      if (closed) throw new Error("File handle closed.");
+      const maxChunk = 512 * 1024;
+      const clampedLen = Math.max(0, length);
+      if (clampedLen === 0) return new Uint8Array(0);
+      if (clampedLen <= maxChunk) {
+        const b64 = b.readBackupRangeAt(rangeId, offset, clampedLen);
+        if (typeof b64 !== "string") throw new Error("Could not read the file.");
+        if (b64.indexOf("ERR:") === 0) throw new Error(b64.slice(4));
+        if (!b64) return new Uint8Array(0);
+        return decodeBase64ToU8(b64);
+      }
+      const chunks: Uint8Array[] = [];
+      let totalRead = 0;
+      for (let off = 0; off < clampedLen; off += maxChunk) {
+        const want = Math.min(maxChunk, clampedLen - off);
+        const b64 = b.readBackupRangeAt(rangeId, offset + off, want);
+        if (typeof b64 !== "string") throw new Error("Could not read the file.");
+        if (b64.indexOf("ERR:") === 0) throw new Error(b64.slice(4));
+        if (!b64) break;
+        const u8 = decodeBase64ToU8(b64);
+        chunks.push(u8);
+        totalRead += u8.byteLength;
+        if (u8.byteLength < want) break;
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      const out = new Uint8Array(totalRead);
+      let pos = 0;
+      for (const c of chunks) {
+        out.set(c, pos);
+        pos += c.byteLength;
+      }
+      return out;
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      try { b.endBackupRange(rangeId); } catch { /* ignore */ }
+    };
+    return { size, readSlice, close };
+  }
+
   // Upload. folderKey picks the chat of that folder. No key uses the top chat.
   // onProgress gets (bytes sent, total bytes) of this file, over all its parts.
-  async function uploadOne(file: File, folderKey?: string, onProgress?: (loaded: number, total: number) => void, signal?: AbortSignal, resumeKey?: string): Promise<{ ok: boolean; error: string }> {
+  async function uploadOne(
+    file: File,
+    folderKey?: string,
+    onProgress?: (loaded: number, total: number) => void,
+    signal?: AbortSignal,
+    resumeKey?: string,
+    readSlice?: (offset: number, length: number) => Promise<Uint8Array>,
+    explicitSize?: number,
+  ): Promise<{ ok: boolean; error: string }> {
     if (signal?.aborted) return { ok: false, error: "Cancelled." };
     const target = folderKey !== undefined ? chatForFolder(folderKey) : fallbackChat;
     if (!target) return { ok: false, error: "Choose a backup chat first." };
@@ -1221,7 +1303,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const saved = localBot.loadBackupBot();
       if (!saved) return { ok: false, error: "Connect a bot first." };
       try {
-        return await localBot.sendBackupFile(saved.token, target.id, file, file.name, onProgress, signal, resumeKey);
+        return await localBot.sendBackupFile(saved.token, target.id, file, file.name, onProgress, signal, resumeKey, readSlice, explicitSize);
       } catch (e) {
         if (signal?.aborted) return { ok: false, error: "Cancelled." };
         return { ok: false, error: e instanceof Error ? e.message : "Upload failed." };
@@ -1229,7 +1311,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
     // account mode
     try {
-      await sendBackupFile(target.id, file, activeAccountId, onProgress, signal, resumeKey);
+      await sendBackupFile(target.id, file, activeAccountId, onProgress, signal, resumeKey, readSlice, explicitSize);
       return { ok: true, error: "" };
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Upload failed.";
@@ -1269,6 +1351,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setError(null);
     setMessage("Scanning selected folders…");
     setResults([]);
+    // Ensure native Android resume journal is hydrated before matching unfinished files.
+    await backupResume.hydrateResumes();
+    refreshResumes();
     // Yield immediately so React paints the spinner and status text before any native work.
     await new Promise((r) => setTimeout(r, 0));
     let finishedWithResult = false;
@@ -1315,36 +1400,76 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       await new Promise((r) => setTimeout(r, 0));
 
+      const lazyThreshold = mode === "bot" ? 19 * 1024 * 1024 : 10 * 1024 * 1024;
+
       for (let i = 0; i < entries.length; i += 1) {
         if (cancelRunRef.current) break;
         const item = entries[i];
         setProgress({ done: i, total: entries.length, current: item.file.name });
-        setMessage(`Reading ${item.file.name}…`);
-        if (typeof b.showBackupProgress === "function") b.showBackupProgress(i, entries.length, `Reading ${item.file.name}`);
+        const target = chatForFolder(item.key);
+        const existingRec = backupResume.readResume(item.sig);
+        const resumeMatches =
+          !!existingRec &&
+          !!target &&
+          backupResume.matchesResume(existingRec, mode, target.id, mode === "account" ? activeAccountId : null);
+        const resumedBytes = resumeMatches ? backupResume.computeUploadedBytes(existingRec!) : 0;
+        const knownTotal = Math.max(0, Number(item.file.size) || existingRec?.totalSize || 0);
+        const resumedPct = resumedBytes > 0 && knownTotal > 0 ? Math.min(99, Math.round((resumedBytes / knownTotal) * 100)) : 0;
+
         let ok = false;
         let err = "";
         const ctrl = new AbortController();
         cancelRef.current = ctrl;
         setCancelling(false);
+        const lazyReader = knownTotal > lazyThreshold ? openAndroidLazyReader(b, item.folderId, item.file) : null;
         try {
-          const file = await readAndroidFile(b, item.folderId, item.file, ctrl.signal, (loaded, total) => {
-            emitFileProgress(`Reading: ${item.file.name}`, loaded, total);
-          });
-          if (ctrl.signal.aborted || cancelRunRef.current) {
-            ok = false;
-            err = "Cancelled.";
-          } else {
-            setMessage(`Uploading ${item.file.name}…`);
-            emitFileProgress(item.file.name, 0, file.size, true);
-            const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal, item.sig);
+          if (lazyReader && lazyReader.size > 0) {
+            const stub = new File([], item.file.name || "file", { type: item.file.mime || "" });
+            if (resumedBytes > 0) {
+              setMessage(`Resuming ${item.file.name} from ${resumedPct}%…`);
+              emitFileProgress(item.file.name, Math.min(resumedBytes, lazyReader.size), lazyReader.size, true);
+            } else {
+              setMessage(`Uploading ${item.file.name}…`);
+              emitFileProgress(item.file.name, 0, lazyReader.size, true);
+            }
+            const res = await uploadOne(
+              stub,
+              item.key,
+              (loaded, total) => emitFileProgress(item.file.name, loaded, total),
+              ctrl.signal,
+              item.sig,
+              lazyReader.readSlice,
+              lazyReader.size,
+            );
             ok = res.ok;
             err = res.error;
-            if (ok) emitFileProgress(item.file.name, file.size, file.size, true);
+            if (ok) emitFileProgress(item.file.name, lazyReader.size, lazyReader.size, true);
+          } else {
+            if (lazyReader) lazyReader.close();
+            setMessage(resumedBytes > 0 ? `Resuming ${item.file.name} from ${resumedPct}%…` : `Reading ${item.file.name}…`);
+            if (typeof b.showBackupProgress === "function") {
+              b.showBackupProgress(i, entries.length, resumedBytes > 0 ? `Resuming ${item.file.name} (${resumedPct}%)` : `Reading ${item.file.name}`);
+            }
+            const file = await readAndroidFile(b, item.folderId, item.file, ctrl.signal, (loaded, total) => {
+              if (resumedBytes === 0) emitFileProgress(`Reading: ${item.file.name}`, loaded, total);
+            });
+            if (ctrl.signal.aborted || cancelRunRef.current) {
+              ok = false;
+              err = "Cancelled.";
+            } else {
+              setMessage(resumedBytes > 0 ? `Resuming ${item.file.name} from ${resumedPct}%…` : `Uploading ${item.file.name}…`);
+              emitFileProgress(item.file.name, Math.min(resumedBytes, file.size), file.size, true);
+              const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal, item.sig);
+              ok = res.ok;
+              err = res.error;
+              if (ok) emitFileProgress(item.file.name, file.size, file.size, true);
+            }
           }
         } catch (e) {
           ok = false;
           err = (ctrl.signal.aborted || cancelRunRef.current) ? "Cancelled." : e instanceof Error ? e.message : "Could not read the file.";
         } finally {
+          lazyReader?.close();
           if (cancelRef.current === ctrl) cancelRef.current = null;
         }
         if (ok) {
@@ -1895,7 +2020,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           <section className="card" style={{ margin: 16, padding: 16 }}>
             <h3>Unfinished uploads ({unfinishedResumes.length})</h3>
             <p style={{ fontSize: 13, marginBottom: 8 }}>
-              These uploads stopped before finishing. Select the same file again to continue from where it stopped. Progress is cleared automatically once the file finishes.
+              These uploads stopped before finishing. {useAndroidFolders ? "Run backup again to continue automatically from where it stopped." : "Select the same file again to continue from where it stopped."} Progress is cleared automatically once the file finishes.
             </p>
             <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
               {unfinishedResumes.map(({ key, record }) => {

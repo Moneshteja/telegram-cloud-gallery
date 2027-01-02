@@ -588,14 +588,29 @@ async function sendBotPart(
 // Send one backup file to a Telegram chat through the bot, straight from this browser.
 // Files larger than BOT_PART_SIZE are split into parts. Each part is a document with a caption marker.
 // The signal cancels this file only.
-export async function sendBackupFile(token: string, chatId: string, file: File, caption?: string, onProgress?: SendProgress, signal?: AbortSignal, resumeKey?: string): Promise<{ ok: boolean; error: string }> {
-  const total = file.size;
-  onProgress?.(0, total);
+export async function sendBackupFile(
+  token: string,
+  chatId: string,
+  file: File,
+  caption?: string,
+  onProgress?: SendProgress,
+  signal?: AbortSignal,
+  resumeKey?: string,
+  readSlice?: (offset: number, length: number) => Promise<Uint8Array>,
+  explicitSize?: number,
+): Promise<{ ok: boolean; error: string }> {
+  const total = typeof explicitSize === "number" && explicitSize >= 0 ? explicitSize : file.size;
   const rKey = resumeKey || null;
   let rec: backupResume.ResumeRecord | null = rKey ? backupResume.readResume(rKey) : null;
   if (rec && !backupResume.matchesResume(rec, "bot", chatId, null)) rec = null;
   if (total <= BOT_PART_SIZE) {
-    const res = await sendBotPart(token, chatId, file, file.name || "file", caption, (loaded) => onProgress?.(loaded, total), true, signal);
+    onProgress?.(0, total);
+    let uploadFile = file;
+    if (readSlice && file.size === 0 && total > 0) {
+      const data = await readSlice(0, total);
+      uploadFile = new File([data as BlobPart], file.name || "file", { type: file.type || guessMimeFromName(file.name || "file") });
+    }
+    const res = await sendBotPart(token, chatId, uploadFile, uploadFile.name || "file", caption, (loaded) => onProgress?.(loaded, total), true, signal);
     if (res.ok) {
       onProgress?.(total, total);
       if (rKey) backupResume.clearResume(rKey);
@@ -636,12 +651,27 @@ export async function sendBackupFile(token: string, chatId: string, file: File, 
   }
   const group = rec.split!.group;
   const startPart = Math.max(0, Math.min(count, rec.partsDone || 0));
+  onProgress?.(Math.min(total, startPart * BOT_PART_SIZE), total);
   for (let i = startPart; i < count; i += 1) {
     if (signal?.aborted) return { ok: false, error: "Cancelled." };
     const start = i * BOT_PART_SIZE;
     const end = Math.min(total, start + BOT_PART_SIZE);
+    const partLen = end - start;
     const partName = partFileName(displayName, i, count);
-    const part = new File([file.slice(start, end)], partName, { type: mime });
+    let part: File;
+    if (readSlice) {
+      const pieceParts: BlobPart[] = [];
+      const SUB = 512 * 1024;
+      for (let off = 0; off < partLen; off += SUB) {
+        if (signal?.aborted) return { ok: false, error: "Cancelled." };
+        const chunk = await readSlice(start + off, Math.min(SUB, partLen - off));
+        pieceParts.push(chunk as BlobPart);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      part = new File(pieceParts, partName, { type: mime });
+    } else {
+      part = new File([file.slice(start, end)], partName, { type: mime });
+    }
     const marker = makeSplitCaption({ group, index: i, count, totalSize: total, partSize: BOT_PART_SIZE, mime, name: displayName });
     const res = await sendBotPart(token, chatId, part, partName, marker, (loaded) => onProgress?.(start + loaded, total), false, signal);
     if (!res.ok) return { ok: false, error: signal?.aborted ? "Cancelled." : `Part ${i + 1} of ${count}: ${res.error}` };

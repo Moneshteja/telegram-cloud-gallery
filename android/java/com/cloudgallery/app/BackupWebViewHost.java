@@ -27,6 +27,8 @@ import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
+import android.webkit.ServiceWorkerController;
+import android.webkit.ServiceWorkerWebSettings;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -39,11 +41,14 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,7 +67,42 @@ final class BackupWebViewHost {
 
     private static final String FOLDER_PREFS = "cg_backup_folders";
     private static final String FOLDER_KEY = "folders";
+    private static final String RESUME_PREFS = "cg_resume_journal";
+    private static final String RESUME_KEY = "progress_v1";
+    private static final int MAX_RESUME_JSON_BYTES = 2 * 1024 * 1024;
     private static final int MAX_OPEN_STREAMS = 8;
+
+    private static final class RangeFile {
+        final Uri docUri;
+        android.os.ParcelFileDescriptor pfd;
+        FileInputStream fis;
+        FileChannel channel;
+        final long size;
+        boolean seekable = true;
+
+        RangeFile(Uri docUri, android.os.ParcelFileDescriptor pfd, FileInputStream fis, FileChannel channel, long size) {
+            this.docUri = docUri;
+            this.pfd = pfd;
+            this.fis = fis;
+            this.channel = channel;
+            this.size = size;
+        }
+
+        void closeQuietly() {
+            if (channel != null) {
+                try { channel.close(); } catch (IOException ignored) { /* ignore */ }
+                channel = null;
+            }
+            if (fis != null) {
+                try { fis.close(); } catch (IOException ignored) { /* ignore */ }
+                fis = null;
+            }
+            if (pfd != null) {
+                try { pfd.close(); } catch (IOException ignored) { /* ignore */ }
+                pfd = null;
+            }
+        }
+    }
 
     private static final String DOWNLOAD_SHIM =
             "(function(){if(window.__tgDl)return;window.__tgDl=true;" +
@@ -94,6 +134,8 @@ final class BackupWebViewHost {
     private int nextSaveId = 0;
     private final Map<String, InputStream> readStreams = new HashMap<String, InputStream>();
     private int nextReadId = 0;
+    private final Map<String, RangeFile> rangeFiles = new HashMap<String, RangeFile>();
+    private int nextRangeId = 0;
     private final Map<String, OutputStream> nativeVideoStreams = new HashMap<String, OutputStream>();
     private final Map<String, File> nativeVideoFiles = new HashMap<String, File>();
     private int nextNativeVideoId = 0;
@@ -246,6 +288,10 @@ final class BackupWebViewHost {
                 try { in.close(); } catch (IOException ignored) { /* ignore */ }
             }
             readStreams.clear();
+            for (RangeFile rf : rangeFiles.values()) {
+                rf.closeQuietly();
+            }
+            rangeFiles.clear();
             for (OutputStream out : nativeVideoStreams.values()) {
                 try { out.close(); } catch (IOException ignored) { /* ignore */ }
             }
@@ -266,6 +312,15 @@ final class BackupWebViewHost {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             WebView.setWebContentsDebuggingEnabled(false);
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                ServiceWorkerWebSettings swSettings = ServiceWorkerController.getInstance().getServiceWorkerWebSettings();
+                swSettings.setAllowFileAccess(false);
+                swSettings.setAllowContentAccess(false);
+                swSettings.setBlockNetworkLoads(false);
+                swSettings.setCacheMode(WebSettings.LOAD_DEFAULT);
+            } catch (Exception ignored) { /* ServiceWorkerController unavailable on some OEM WebViews */ }
+        }
         WebView wv = new WebView(ctx);
         wv.setBackgroundColor(0xFFFFFFFF);
         WebSettings settings = wv.getSettings();
@@ -277,7 +332,7 @@ final class BackupWebViewHost {
         settings.setAllowFileAccessFromFileURLs(false);
         settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setGeolocationEnabled(false);
-        settings.setMediaPlaybackRequiresUserGesture(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
         wv.addJavascriptInterface(new Bridge(), "AndroidGallery");
@@ -887,6 +942,159 @@ final class BackupWebViewHost {
             if (in != null) {
                 try { in.close(); } catch (IOException ignored) { /* ignore */ }
             }
+        }
+
+        @JavascriptInterface
+        public String beginBackupRange(String folderId, String docId) {
+            if (!isTrustedOrigin()) return "ERR:Untrusted origin.";
+            if (!isApprovedFolder(folderId)) return "ERR:Folder is not approved.";
+            synchronized (BackupWebViewHost.this) {
+                if (rangeFiles.size() >= MAX_OPEN_STREAMS) return "ERR:Too many open files.";
+            }
+            android.os.ParcelFileDescriptor pfd = null;
+            FileInputStream fis = null;
+            try {
+                Uri treeUri = Uri.parse(folderId);
+                ContentResolver resolver = appCtx.getContentResolver();
+                if (!AppSecurity.isValidDocIdForTree(resolver, treeUri, docId)) {
+                    return "ERR:Invalid document path.";
+                }
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                pfd = resolver.openFileDescriptor(docUri, "r");
+                if (pfd == null) return "ERR:Could not open the file.";
+                long size = pfd.getStatSize();
+                fis = new FileInputStream(pfd.getFileDescriptor());
+                FileChannel ch = fis.getChannel();
+                if (size < 0 && ch != null) {
+                    try { size = ch.size(); } catch (IOException ignored) { /* leave -1 */ }
+                }
+                RangeFile rf = new RangeFile(docUri, pfd, fis, ch, size);
+                String rid;
+                synchronized (BackupWebViewHost.this) {
+                    rid = "RG" + (++nextRangeId);
+                    rangeFiles.put(rid, rf);
+                }
+                JSONObject res = new JSONObject();
+                res.put("id", rid);
+                res.put("size", size);
+                return res.toString();
+            } catch (Exception e) {
+                if (fis != null) {
+                    try { fis.close(); } catch (IOException ignored) { /* ignore */ }
+                }
+                if (pfd != null) {
+                    try { pfd.close(); } catch (IOException ignored) { /* ignore */ }
+                }
+                return "ERR:Could not open the file.";
+            }
+        }
+
+        @JavascriptInterface
+        public String readBackupRangeAt(String rangeId, double offsetDouble, int length) {
+            if (!isTrustedOrigin()) return "ERR:Untrusted origin.";
+            RangeFile rf;
+            synchronized (BackupWebViewHost.this) { rf = rangeFiles.get(rangeId); }
+            if (rf == null) return "ERR:File handle closed.";
+            if (Double.isNaN(offsetDouble) || Double.isInfinite(offsetDouble) || offsetDouble < 0) {
+                return "ERR:Invalid offset.";
+            }
+            long offset = (long) Math.floor(offsetDouble);
+            int cap = Math.max(1024, Math.min(length, 512 * 1024));
+            byte[] buf = new byte[cap];
+            int total = 0;
+            synchronized (rf) {
+                if (rf.seekable && rf.channel != null) {
+                    try {
+                        ByteBuffer bb = ByteBuffer.wrap(buf);
+                        while (total < cap) {
+                            int n = rf.channel.read(bb, offset + total);
+                            if (n < 0) break;
+                            if (n == 0) continue;
+                            total += n;
+                        }
+                        if (total <= 0) return "";
+                        return Base64.encodeToString(buf, 0, total, Base64.NO_WRAP);
+                    } catch (Exception ignored) {
+                        // Non-seekable SAF provider (e.g. cloud pipe); fall back to streaming skip.
+                        rf.seekable = false;
+                        total = 0;
+                    }
+                }
+                InputStream in = null;
+                try {
+                    in = appCtx.getContentResolver().openInputStream(rf.docUri);
+                    if (in == null) return "ERR:Could not read the file.";
+                    long remainingSkip = offset;
+                    while (remainingSkip > 0) {
+                        long skipped = in.skip(remainingSkip);
+                        if (skipped > 0) {
+                            remainingSkip -= skipped;
+                        } else {
+                            int b = in.read();
+                            if (b < 0) return "";
+                            remainingSkip -= 1;
+                        }
+                    }
+                    while (total < cap) {
+                        int n = in.read(buf, total, cap - total);
+                        if (n < 0) break;
+                        total += n;
+                    }
+                    if (total <= 0) return "";
+                    return Base64.encodeToString(buf, 0, total, Base64.NO_WRAP);
+                } catch (Exception e) {
+                    return "ERR:Could not read the file.";
+                } finally {
+                    if (in != null) {
+                        try { in.close(); } catch (IOException ignored) { /* ignore */ }
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public void endBackupRange(String rangeId) {
+            if (!isTrustedOrigin()) return;
+            RangeFile rf;
+            synchronized (BackupWebViewHost.this) { rf = rangeFiles.remove(rangeId); }
+            if (rf != null) {
+                synchronized (rf) {
+                    rf.closeQuietly();
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public String getResumeJournal() {
+            if (!isTrustedOrigin()) return "{}";
+            try {
+                SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
+                String raw = sp.getString(RESUME_KEY, "{}");
+                return (raw == null || raw.isEmpty()) ? "{}" : raw;
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean setResumeJournal(String json) {
+            if (!isTrustedOrigin()) return false;
+            if (json == null || json.length() > MAX_RESUME_JSON_BYTES) return false;
+            try {
+                SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
+                return sp.edit().putString(RESUME_KEY, json).commit();
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void clearResumeJournal() {
+            if (!isTrustedOrigin()) return;
+            try {
+                SharedPreferences sp = appCtx.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
+                sp.edit().remove(RESUME_KEY).commit();
+            } catch (Exception ignored) { /* ignore */ }
         }
 
         @JavascriptInterface

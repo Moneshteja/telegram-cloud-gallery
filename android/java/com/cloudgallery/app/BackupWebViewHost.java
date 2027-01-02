@@ -254,6 +254,10 @@ final class BackupWebViewHost {
                 try { f.delete(); } catch (Exception ignored) { /* ignore */ }
             }
             nativeVideoFiles.clear();
+            for (FolderScanJob job : scanJobs.values()) {
+                job.cancelled = true;
+            }
+            scanJobs.clear();
         }
     }
 
@@ -326,6 +330,16 @@ final class BackupWebViewHost {
                 MainActivity a = activityRef.get();
                 if (a == null) return false;
                 return a.showFileChooser(callback);
+            }
+
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage msg) {
+                if (msg != null && msg.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                    String m = msg.message() == null ? "JS error" : msg.message();
+                    if (m.length() > 120) m = m.substring(0, 120);
+                    BackupAlarmReceiver.setLastStatus(appCtx, "JS error: " + m);
+                }
+                return super.onConsoleMessage(msg);
             }
         });
         return wv;
@@ -478,7 +492,33 @@ final class BackupWebViewHost {
         }
     }
 
-    private void collectDocs(Uri treeUri, String parentDocId, String prefix, JSONArray out) {
+    private static final int MAX_SCAN_DEPTH = 16;
+    private static final int MAX_SCAN_FILES = 10000;
+
+    private static final class FolderScanJob {
+        volatile boolean done = false;
+        volatile boolean cancelled = false;
+        volatile int count = 0;
+        volatile String error = "";
+        final JSONArray files = new JSONArray();
+    }
+
+    private final Map<String, FolderScanJob> scanJobs = new HashMap<String, FolderScanJob>();
+    private int nextScanId = 0;
+
+    private void collectDocs(
+            Uri treeUri,
+            String parentDocId,
+            String prefix,
+            int depth,
+            java.util.Set<String> visited,
+            FolderScanJob job,
+            JSONArray out
+    ) {
+        if (depth > MAX_SCAN_DEPTH || out.length() >= MAX_SCAN_FILES) return;
+        if (job != null && job.cancelled) return;
+        if (parentDocId == null || !visited.add(parentDocId)) return;
+
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
         String[] cols = new String[] {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -492,6 +532,8 @@ final class BackupWebViewHost {
             c = appCtx.getContentResolver().query(children, cols, null, null, null);
             if (c == null) return;
             while (c.moveToNext()) {
+                if (out.length() >= MAX_SCAN_FILES) break;
+                if (job != null && job.cancelled) break;
                 String docId = c.getString(0);
                 if (docId == null) continue;
                 String name = c.getString(1);
@@ -501,7 +543,7 @@ final class BackupWebViewHost {
                 long modified = c.isNull(4) ? 0 : c.getLong(4);
                 String rel = prefix.isEmpty() ? name : prefix + "/" + name;
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    collectDocs(treeUri, docId, rel, out);
+                    collectDocs(treeUri, docId, rel, depth + 1, visited, job, out);
                 } else {
                     try {
                         JSONObject o = new JSONObject();
@@ -511,7 +553,10 @@ final class BackupWebViewHost {
                         o.put("size", size);
                         o.put("mtime", modified);
                         o.put("mime", mime == null ? "" : mime);
-                        out.put(o);
+                        synchronized (out) {
+                            out.put(o);
+                            if (job != null) job.count = out.length();
+                        }
                     } catch (Exception ignored) { /* skip */ }
                 }
             }
@@ -710,9 +755,78 @@ final class BackupWebViewHost {
             try {
                 Uri treeUri = Uri.parse(id);
                 String rootDoc = DocumentsContract.getTreeDocumentId(treeUri);
-                collectDocs(treeUri, rootDoc, "", out);
+                collectDocs(treeUri, rootDoc, "", 0, new java.util.HashSet<String>(), null, out);
             } catch (Exception ignored) { /* ignore */ }
             return out.toString();
+        }
+
+        @JavascriptInterface
+        public String startFolderScan(final String id) {
+            if (!isTrustedOrigin()) return "ERR:Untrusted origin.";
+            if (!isApprovedFolder(id)) return "ERR:Folder is not approved.";
+            final String scanId;
+            final FolderScanJob job = new FolderScanJob();
+            synchronized (BackupWebViewHost.this) {
+                if (scanJobs.size() >= MAX_OPEN_STREAMS) {
+                    return "ERR:Too many scans running.";
+                }
+                scanId = "SC" + (++nextScanId);
+                scanJobs.put(scanId, job);
+            }
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Uri treeUri = Uri.parse(id);
+                        String rootDoc = DocumentsContract.getTreeDocumentId(treeUri);
+                        collectDocs(treeUri, rootDoc, "", 0, new java.util.HashSet<String>(), job, job.files);
+                    } catch (Exception e) {
+                        job.error = e.getMessage() == null ? "Could not scan folder." : e.getMessage();
+                    } finally {
+                        job.done = true;
+                    }
+                }
+            }, "cg-scan-" + scanId);
+            t.setDaemon(true);
+            t.start();
+            return scanId;
+        }
+
+        @JavascriptInterface
+        public String pollFolderScan(String scanId) {
+            if (!isTrustedOrigin()) return "{\"done\":true,\"error\":\"Untrusted origin.\",\"count\":0,\"files\":[]}";
+            FolderScanJob job;
+            synchronized (BackupWebViewHost.this) {
+                job = scanJobs.get(scanId);
+            }
+            if (job == null) return "{\"done\":true,\"error\":\"Scan not found.\",\"count\":0,\"files\":[]}";
+            JSONObject res = new JSONObject();
+            try {
+                res.put("done", job.done);
+                res.put("count", job.count);
+                res.put("error", job.error == null ? "" : job.error);
+                if (job.done) {
+                    synchronized (job.files) {
+                        res.put("files", job.files);
+                    }
+                    synchronized (BackupWebViewHost.this) {
+                        scanJobs.remove(scanId);
+                    }
+                }
+            } catch (Exception e) {
+                return "{\"done\":true,\"error\":\"Scan failed.\",\"count\":0,\"files\":[]}";
+            }
+            return res.toString();
+        }
+
+        @JavascriptInterface
+        public void cancelFolderScan(String scanId) {
+            if (!isTrustedOrigin()) return;
+            FolderScanJob job;
+            synchronized (BackupWebViewHost.this) {
+                job = scanJobs.remove(scanId);
+            }
+            if (job != null) job.cancelled = true;
         }
 
         @JavascriptInterface
@@ -749,7 +863,7 @@ final class BackupWebViewHost {
             synchronized (BackupWebViewHost.this) { in = readStreams.get(readId); }
             if (in == null) return "ERR:Could not read the file.";
             try {
-                int cap = Math.max(1024, Math.min(maxBytes, 1024 * 1024));
+                int cap = Math.max(1024, Math.min(maxBytes, 256 * 1024));
                 byte[] buf = new byte[cap];
                 int total = 0;
                 while (total < cap) {

@@ -93,18 +93,22 @@ final class AppSecurity {
             String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
             if (rootDocId == null || rootDocId.isEmpty()) return false;
             if (docId.equals(rootDocId)) return true;
-            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            // Fast path: standard ExternalStorage / Downloads hierarchical prefix (zero extra Binder IPC).
+            if (docId.startsWith(rootDocId + "/") || docId.startsWith(rootDocId + ":")) {
+                return true;
+            }
+            // Fallback for opaque non-hierarchical document providers.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 try {
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
                     if (DocumentsContract.isChildDocument(resolver, treeUri, docUri)) {
                         return true;
                     }
                 } catch (Exception ignored) {
-                    /* fall through to prefix check for providers that do not implement isChildDocument */
+                    /* treat as invalid */
                 }
             }
-            // Standard ExternalStorage / Downloads prefix check.
-            return docId.startsWith(rootDocId + "/") || docId.startsWith(rootDocId + ":");
+            return false;
         } catch (Exception e) {
             return false;
         }

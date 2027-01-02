@@ -93,6 +93,10 @@ public class BackupForegroundService extends Service {
         return t > 0L && (System.currentTimeMillis() - t) < SCHEDULED_HYDRATION_GRACE_MS;
     }
 
+    private static volatile java.lang.ref.WeakReference<BackupForegroundService> activeRef =
+            new java.lang.ref.WeakReference<BackupForegroundService>(null);
+    private static volatile long lastNotifUpdateMs = 0L;
+
     public static void startActive(Context ctx, int total, String current) {
         Intent i = new Intent(ctx, BackupForegroundService.class);
         i.setAction(ACTION_START_ACTIVE);
@@ -108,16 +112,54 @@ public class BackupForegroundService extends Service {
     }
 
     public static void updateProgress(Context ctx, int done, int total, String current) {
+        long now = System.currentTimeMillis();
+        BackupForegroundService svc = activeRef.get();
+        if (svc != null && running) {
+            // Fast path: update notification directly on main looper without spamming startService().
+            final int fDone = done;
+            final int fTotal = total;
+            final String fCurrent = current == null ? "" : current;
+            backupActive = true;
+            if (now - lastNotifUpdateMs < 500L && fDone < fTotal) {
+                // Still reset watchdog promptly even if skipping a redundant UI redraw.
+                svc.handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        BackupForegroundService s = activeRef.get();
+                        if (s != null) s.resetStallWatchdog();
+                    }
+                });
+                return;
+            }
+            lastNotifUpdateMs = now;
+            svc.handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    BackupForegroundService s = activeRef.get();
+                    if (s == null || !running) return;
+                    s.handler.removeCallbacks(s.startupWatchdog);
+                    s.handler.removeCallbacks(s.cancelHardStop);
+                    s.resetStallWatchdog();
+                    String text = fTotal > 0
+                            ? (fDone + "/" + fTotal + (!fCurrent.isEmpty() ? "  ·  " + fCurrent : ""))
+                            : (!fCurrent.isEmpty() ? fCurrent : "Backing up…");
+                    Notification n = s.buildProgressNotification("Backing up to Telegram", text, fDone, fTotal);
+                    if (!s.foregroundStarted) {
+                        s.promoteForeground(n);
+                    } else {
+                        NotificationManager nm = (NotificationManager) s.getSystemService(Context.NOTIFICATION_SERVICE);
+                        if (nm != null) nm.notify(BACKUP_NOTIF_ID, n);
+                    }
+                }
+            });
+            return;
+        }
         Intent i = new Intent(ctx, BackupForegroundService.class);
         i.setAction(ACTION_UPDATE_PROGRESS);
         i.putExtra(EXTRA_DONE, done);
         i.putExtra(EXTRA_TOTAL, total);
         i.putExtra(EXTRA_CURRENT, current == null ? "" : current);
-        if (running) {
-            try { ctx.startService(i); } catch (Exception ignored) { startCompat(ctx, i); }
-        } else {
-            startCompat(ctx, i);
-        }
+        startCompat(ctx, i);
     }
 
     public static void finish(Context ctx, boolean showResult, int okCount, int failCount, String details) {
@@ -144,10 +186,14 @@ public class BackupForegroundService extends Service {
     }
 
     private static void startCompat(Context ctx, Intent i) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ctx.startForegroundService(i);
-        } else {
-            ctx.startService(i);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(i);
+            } else {
+                ctx.startService(i);
+            }
+        } catch (Exception e) {
+            BackupAlarmReceiver.setLastStatus(ctx, "FGS blocked: " + e.getClass().getSimpleName());
         }
     }
 
@@ -155,6 +201,7 @@ public class BackupForegroundService extends Service {
     public void onCreate() {
         super.onCreate();
         running = true;
+        activeRef = new java.lang.ref.WeakReference<BackupForegroundService>(this);
     }
 
     @Override
@@ -415,7 +462,9 @@ public class BackupForegroundService extends Service {
         releaseWakeLock();
         running = false;
         backupActive = false;
+        scheduledStartedAt = 0L;
         foregroundStarted = false;
+        activeRef = new java.lang.ref.WeakReference<BackupForegroundService>(null);
         super.onDestroy();
     }
 }

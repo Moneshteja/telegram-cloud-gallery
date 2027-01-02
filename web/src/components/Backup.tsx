@@ -353,16 +353,26 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   // Aborts only the file that is being sent now.
   const cancelRef = useRef<AbortController | null>(null);
   const progressEmitRef = useRef(0);
+  const androidNotifEmitRef = useRef(0);
   function emitFileProgress(name: string, loaded: number, total: number, force = false): void {
     const now = Date.now();
     if (!force && now - progressEmitRef.current < 120) return;
     progressEmitRef.current = now;
     setFileProgress({ name, loaded, total });
-    if (!getAndroidBridge()) {
-      const p = progressRef.current;
+    const ab = getAndroidBridge();
+    const p = progressRef.current;
+    if (!ab) {
       backupNotify.showBackupProgressNotification(p?.done || 0, p?.total || 1, name, loaded, total, force);
       if (keepAliveEnabled) {
         bgKeepAlive.updateKeepAliveProgress(p?.done || 0, p?.total || 1, name, loaded, total);
+      }
+    } else if (typeof ab.showBackupProgress === "function" && (force || now - androidNotifEmitRef.current >= 1000)) {
+      androidNotifEmitRef.current = now;
+      const pct = total > 0 ? Math.round((Math.max(0, Math.min(loaded, total)) / total) * 100) : 0;
+      try {
+        ab.showBackupProgress(p?.done || 0, p?.total || 1, `${name} · ${pct}%`);
+      } catch {
+        /* ignore */
       }
     }
   }
@@ -1119,23 +1129,77 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     setMessage("All folders removed.");
   }
 
-  async function readAndroidFile(b: any, folderId: string, entry: AndroidFile): Promise<File> {
+  async function scanAndroidFolderAsync(b: any, folder: AndroidFolder): Promise<AndroidFile[]> {
+    if (typeof b.startFolderScan === "function" && typeof b.pollFolderScan === "function") {
+      const scanId = b.startFolderScan(folder.id);
+      if (typeof scanId === "string" && scanId.indexOf("ERR:") !== 0) {
+        try {
+          for (;;) {
+            if (cancelRunRef.current) {
+              if (typeof b.cancelFolderScan === "function") b.cancelFolderScan(scanId);
+              return [];
+            }
+            const raw = b.pollFolderScan(scanId);
+            const parsed = JSON.parse(raw || "{}");
+            if (parsed.done) {
+              return Array.isArray(parsed.files) ? parsed.files : [];
+            }
+            setMessage(`Scanning ${folder.name}… ${parsed.count || 0} file(s) found`);
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        } catch {
+          return [];
+        }
+      }
+    }
+    // Fallback for older APKs without async folder scan.
+    await new Promise((r) => setTimeout(r, 0));
+    try {
+      const parsed = JSON.parse(b.listBackupFolderFiles(folder.id) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function readAndroidFile(
+    b: any,
+    folderId: string,
+    entry: AndroidFile,
+    signal?: AbortSignal,
+    onReadProgress?: (loaded: number, total: number) => void,
+  ): Promise<File> {
     const started = b.beginBackupRead(folderId, entry.docId);
     if (typeof started !== "string" || started.indexOf("ERR:") === 0) {
       throw new Error(typeof started === "string" && started.indexOf("ERR:") === 0 ? started.slice(4) : "Could not open the file.");
     }
     const readId = started;
     const parts: BlobPart[] = [];
+    const expectedTotal = Math.max(0, Number(entry.size) || 0);
+    let bytesRead = 0;
+    let lastYield = Date.now();
     try {
       for (;;) {
-        const b64 = b.readBackupChunk(readId, 512 * 1024);
+        if (signal?.aborted || cancelRunRef.current) {
+          throw new Error("Cancelled.");
+        }
+        const b64 = b.readBackupChunk(readId, 256 * 1024);
         if (typeof b64 !== "string") throw new Error("Could not read the file.");
         if (b64.indexOf("ERR:") === 0) throw new Error(b64.slice(4));
         if (!b64) break;
         const bin = atob(b64);
-        const u8 = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i += 1) u8[i] = bin.charCodeAt(i);
+        const len = bin.length;
+        const u8 = new Uint8Array(len);
+        for (let i = 0; i < len; i += 1) u8[i] = bin.charCodeAt(i);
         parts.push(u8);
+        bytesRead += len;
+        if (onReadProgress) onReadProgress(bytesRead, expectedTotal || bytesRead);
+        // Yield after every chunk so the WebView UI, spinner, progress bar, and Cancel button stay responsive.
+        const now = Date.now();
+        if (now - lastYield >= 8 || len >= 128 * 1024) {
+          lastYield = now;
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
     } finally {
       try {
@@ -1203,28 +1267,30 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     cancelRunRef.current = false;
     setBusy(true);
     setError(null);
-    setMessage(null);
+    setMessage("Scanning selected folders…");
     setResults([]);
+    // Yield immediately so React paints the spinner and status text before any native work.
+    await new Promise((r) => setTimeout(r, 0));
     let finishedWithResult = false;
     try {
       const sent = loadSent();
       const entries: { folderId: string; file: AndroidFile; sig: string; key: string }[] = [];
       let totalFound = 0;
       for (const folder of enabledAndroidFolders) {
+        if (cancelRunRef.current) break;
         if (folder.hasRead === false) continue;
-        let list: AndroidFile[] = [];
-        try {
-          const parsed = JSON.parse(b.listBackupFolderFiles(folder.id) || "[]");
-          if (Array.isArray(parsed)) list = parsed;
-        } catch {
-          list = [];
-        }
+        setMessage(`Scanning ${folder.name}…`);
+        const list = await scanAndroidFolderAsync(b, folder);
         for (const item of list) {
           if (!item || typeof item.docId !== "string") continue;
           totalFound += 1;
           const sig = `android:${folder.id}:${item.relPath || item.name}|${item.size}|${item.mtime}`;
           if (!sent.has(sig)) entries.push({ folderId: folder.id, file: item, sig, key: androidFolderKey(folder.id) });
         }
+      }
+      if (cancelRunRef.current) {
+        setMessage("Backup cancelled.");
+        return false;
       }
       if (!totalFound) {
         setMessage("No files found in the selected folders.");
@@ -1239,6 +1305,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const deleteAfter = deleteAfterBackup();
       const out: UploadResult[] = [];
       let deleted = 0;
+      setMessage(`Found ${entries.length} new file(s). Starting backup…`);
       setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
       // Promote to a real Android Foreground Service (type=dataSync) ONLY while uploading.
       if (typeof b.startBackupService === "function") {
@@ -1246,23 +1313,29 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       } else if (typeof b.showBackupProgress === "function") {
         b.showBackupProgress(0, entries.length, entries[0].file.name);
       }
+      await new Promise((r) => setTimeout(r, 0));
 
       for (let i = 0; i < entries.length; i += 1) {
         if (cancelRunRef.current) break;
         const item = entries[i];
         setProgress({ done: i, total: entries.length, current: item.file.name });
-        if (typeof b.showBackupProgress === "function") b.showBackupProgress(i, entries.length, item.file.name);
+        setMessage(`Reading ${item.file.name}…`);
+        if (typeof b.showBackupProgress === "function") b.showBackupProgress(i, entries.length, `Reading ${item.file.name}`);
         let ok = false;
         let err = "";
         const ctrl = new AbortController();
         cancelRef.current = ctrl;
         setCancelling(false);
         try {
-          const file = await readAndroidFile(b, item.folderId, item.file);
+          const file = await readAndroidFile(b, item.folderId, item.file, ctrl.signal, (loaded, total) => {
+            emitFileProgress(`Reading: ${item.file.name}`, loaded, total);
+          });
           if (ctrl.signal.aborted || cancelRunRef.current) {
             ok = false;
             err = "Cancelled.";
           } else {
+            setMessage(`Uploading ${item.file.name}…`);
+            emitFileProgress(item.file.name, 0, file.size, true);
             const res = await uploadOne(file, item.key, (loaded, total) => emitFileProgress(item.file.name, loaded, total), ctrl.signal, item.sig);
             ok = res.ok;
             err = res.error;

@@ -8,6 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -17,8 +18,9 @@ import android.os.PowerManager;
 /**
  * Foreground Service (type=dataSync) that runs ONLY while a backup is actively running.
  * - Idle / browsing gallery: service is NOT running at all.
- * - Manual backup started and user closes/swipes app: service keeps the shared backup WebView
- *   alive with a partial WakeLock and live progress notification until all files finish or cancel.
+ * - Manual backup started and user switches apps or closes/swipes app: service keeps the shared
+ *   backup WebView alive (unpaused timers, renderer priority IMPORTANT, partial WakeLock, WifiLock)
+ *   with live progress notification until all files finish or cancel.
  * - Scheduled alarm fires with app closed: BackupAlarmReceiver starts this service headless,
  *   which loads ?view=backup&autostart=1 in BackupWebViewHost, runs the backup, then stops itself.
  */
@@ -46,6 +48,7 @@ public class BackupForegroundService extends Service {
     private static final long SCHEDULED_HYDRATION_GRACE_MS = 20L * 1000L; // 20s grace for WebView/React hydration
     private static final long STALL_WATCHDOG_MS = 10L * 60L * 1000L; // 10 min without progress
     private static final long CANCEL_HARD_STOP_MS = 5L * 1000L; // 5s grace period for JS cancel
+    private static final long BG_KEEPALIVE_TICK_MS = 2000L; // keep WebView timers & priority alive while uploading
 
     private static volatile boolean running = false;
     private static volatile boolean backupActive = false;
@@ -53,8 +56,18 @@ public class BackupForegroundService extends Service {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private boolean foregroundStarted = false;
     private boolean scheduledLaunch = false;
+
+    private final Runnable bgKeepAliveTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || (!backupActive && !scheduledLaunch)) return;
+            BackupWebViewHost.get(getApplicationContext()).keepWebViewAwake();
+            handler.postDelayed(this, BG_KEEPALIVE_TICK_MS);
+        }
+    };
 
     private final Runnable startupWatchdog = new Runnable() {
         @Override
@@ -249,6 +262,7 @@ public class BackupForegroundService extends Service {
             handler.removeCallbacks(cancelHardStop);
             resetStallWatchdog();
             acquireWakeLock();
+            startBgKeepAliveTick();
             String text = total > 0
                     ? ("0/" + total + (current != null && !current.isEmpty() ? "  ·  " + current : ""))
                     : "Backing up…";
@@ -258,6 +272,7 @@ public class BackupForegroundService extends Service {
             scheduledStartedAt = System.currentTimeMillis();
             BackupAlarmReceiver.setLastStatus(this, "Checking scheduled backup in background");
             acquireWakeLock();
+            startBgKeepAliveTick();
             promoteForeground(buildProgressNotification("Scheduled backup", "Checking for new files…", 0, 0));
             handler.removeCallbacks(startupWatchdog);
             handler.postDelayed(startupWatchdog, SCHEDULED_STARTUP_WATCHDOG_MS);
@@ -271,6 +286,7 @@ public class BackupForegroundService extends Service {
             handler.removeCallbacks(cancelHardStop);
             resetStallWatchdog();
             acquireWakeLock();
+            startBgKeepAliveTick();
             String text = total > 0
                     ? (done + "/" + total + (current != null && !current.isEmpty() ? "  ·  " + current : ""))
                     : "Backing up…";
@@ -285,6 +301,7 @@ public class BackupForegroundService extends Service {
             BackupAlarmReceiver.setLastStatus(this, "Cancelled from notification");
             handler.removeCallbacks(startupWatchdog);
             handler.removeCallbacks(stallWatchdog);
+            handler.removeCallbacks(bgKeepAliveTick);
             BackupWebViewHost.get(getApplicationContext()).requestCancelFromNative();
             Notification n = buildProgressNotification("Cancelling backup…", "Stopping active upload", 0, 0);
             if (foregroundStarted) {
@@ -330,6 +347,11 @@ public class BackupForegroundService extends Service {
         finishAndStop(true, 0, 1, "Backup paused by system limit. Open app to resume.");
     }
 
+    private void startBgKeepAliveTick() {
+        handler.removeCallbacks(bgKeepAliveTick);
+        handler.post(bgKeepAliveTick);
+    }
+
     private void resetStallWatchdog() {
         handler.removeCallbacks(stallWatchdog);
         handler.postDelayed(stallWatchdog, STALL_WATCHDOG_MS);
@@ -339,6 +361,7 @@ public class BackupForegroundService extends Service {
         handler.removeCallbacks(startupWatchdog);
         handler.removeCallbacks(stallWatchdog);
         handler.removeCallbacks(cancelHardStop);
+        handler.removeCallbacks(bgKeepAliveTick);
         backupActive = false;
         scheduledLaunch = false;
         scheduledStartedAt = 0L;
@@ -395,12 +418,32 @@ public class BackupForegroundService extends Service {
                 wakeLock.acquire(WAKELOCK_MAX_MS);
             }
         } catch (Exception ignored) { /* ignore */ }
+        try {
+            if (wifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                            : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, "CloudGallery:BackupWifiLock");
+                    wifiLock.setReferenceCounted(false);
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Exception ignored) { /* ignore */ }
     }
 
     private void releaseWakeLock() {
         try {
             if (wakeLock != null && wakeLock.isHeld()) {
                 wakeLock.release();
+            }
+        } catch (Exception ignored) { /* ignore */ }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
             }
         } catch (Exception ignored) { /* ignore */ }
     }
@@ -487,6 +530,7 @@ public class BackupForegroundService extends Service {
         handler.removeCallbacks(startupWatchdog);
         handler.removeCallbacks(stallWatchdog);
         handler.removeCallbacks(cancelHardStop);
+        handler.removeCallbacks(bgKeepAliveTick);
         releaseWakeLock();
         running = false;
         backupActive = false;

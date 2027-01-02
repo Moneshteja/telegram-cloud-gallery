@@ -156,7 +156,32 @@ final class BackupWebViewHost {
     private MutableContextWrapper contextWrapper;
     private WebView webView;
     private WeakReference<MainActivity> activityRef = new WeakReference<MainActivity>(null);
+    private volatile boolean activityForeground = false;
     private volatile String currentMainFrameUrl = "";
+
+    /**
+     * WebView subclass that keeps Chromium's JS renderer/timers/network active even when the user
+     * switches to another app — ONLY while a backup is actively running. When idle, visibility
+     * propagates normally so zero background work runs.
+     */
+    private static final class BackupWebView extends WebView {
+        BackupWebView(Context ctx) {
+            super(ctx);
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            if (visibility != View.VISIBLE && BackupForegroundService.isBackupActive()) {
+                super.onWindowVisibilityChanged(View.VISIBLE);
+                return;
+            }
+            super.onWindowVisibilityChanged(visibility);
+        }
+
+        void applyVisibilityRaw(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+        }
+    }
 
     private final Map<String, OutputStream> saveStreams = new HashMap<String, OutputStream>();
     private final Map<String, Uri> saveUris = new HashMap<String, Uri>();
@@ -183,6 +208,7 @@ final class BackupWebViewHost {
     @SuppressLint("SetJavaScriptEnabled")
     WebView attachActivity(MainActivity activity, String initialUrl) {
         activityRef = new WeakReference<MainActivity>(activity);
+        activityForeground = true;
         boolean created = false;
         if (webView == null) {
             contextWrapper = new MutableContextWrapper(activity);
@@ -192,6 +218,10 @@ final class BackupWebViewHost {
             contextWrapper.setBaseContext(activity);
             ViewGroup parent = (ViewGroup) webView.getParent();
             if (parent != null) parent.removeView(webView);
+            try {
+                webView.onResume();
+                webView.resumeTimers();
+            } catch (Exception ignored) { /* ignore */ }
         }
         if (created && initialUrl != null) {
             currentMainFrameUrl = initialUrl;
@@ -201,6 +231,54 @@ final class BackupWebViewHost {
             webView.loadUrl(initialUrl);
         }
         return webView;
+    }
+
+    private void setRendererBoost(boolean important) {
+        if (webView == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                if (important) {
+                    webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+                } else {
+                    webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true);
+                }
+            } catch (Exception ignored) { /* ignore */ }
+        }
+    }
+
+    void onActivityVisibilityChanged(MainActivity activity, boolean foreground) {
+        MainActivity current = activityRef.get();
+        if (current != activity) return;
+        activityForeground = foreground;
+        if (foreground) {
+            keepWebViewAwake();
+        } else if (BackupForegroundService.isBackupActive() || BackupForegroundService.isRunning()) {
+            // User switched to another app while a backup is running: prevent WebView from pausing/throttling!
+            keepWebViewAwake();
+        } else if (webView != null) {
+            setRendererBoost(false);
+            try { webView.onPause(); } catch (Exception ignored) { /* ignore */ }
+        }
+    }
+
+    void keepWebViewAwake() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) return;
+                boolean boost = BackupForegroundService.isBackupActive() || BackupForegroundService.isRunning();
+                setRendererBoost(boost);
+                try {
+                    webView.onResume();
+                    webView.resumeTimers();
+                } catch (Exception ignored) { /* ignore */ }
+                if (boost && webView instanceof BackupWebView) {
+                    try {
+                        ((BackupWebView) webView).applyVisibilityRaw(View.VISIBLE);
+                    } catch (Exception ignored) { /* ignore */ }
+                }
+            }
+        });
     }
 
     private void scheduleResumeFlushLocked() {
@@ -244,6 +322,7 @@ final class BackupWebViewHost {
         MainActivity current = activityRef.get();
         if (current != activity) return;
         activityRef = new WeakReference<MainActivity>(null);
+        activityForeground = false;
         requestResumeFlush();
         if (webView != null) {
             ViewGroup parent = (ViewGroup) webView.getParent();
@@ -252,7 +331,9 @@ final class BackupWebViewHost {
                 contextWrapper.setBaseContext(appCtx);
             }
         }
-        if (!BackupForegroundService.isBackupActive() && !BackupForegroundService.isRunning()) {
+        if (BackupForegroundService.isBackupActive() || BackupForegroundService.isRunning()) {
+            keepWebViewAwake();
+        } else {
             destroyWebView();
         }
     }
@@ -266,10 +347,16 @@ final class BackupWebViewHost {
                     contextWrapper = new MutableContextWrapper(appCtx);
                     webView = createHardenedWebView(contextWrapper);
                 }
+                setRendererBoost(true);
                 try {
                     webView.onResume();
                     webView.resumeTimers();
                 } catch (Exception ignored) { /* ignore */ }
+                if (webView instanceof BackupWebView) {
+                    try {
+                        ((BackupWebView) webView).applyVisibilityRaw(View.VISIBLE);
+                    } catch (Exception ignored) { /* ignore */ }
+                }
                 currentMainFrameUrl = url;
                 webView.loadUrl(url);
             }
@@ -281,8 +368,16 @@ final class BackupWebViewHost {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
+                setRendererBoost(false);
                 if (activityRef.get() == null) {
                     destroyWebView();
+                } else if (!activityForeground && webView != null) {
+                    if (webView instanceof BackupWebView) {
+                        try {
+                            ((BackupWebView) webView).applyVisibilityRaw(View.GONE);
+                        } catch (Exception ignored) { /* ignore */ }
+                    }
+                    try { webView.onPause(); } catch (Exception ignored) { /* ignore */ }
                 }
             }
         });
@@ -389,7 +484,7 @@ final class BackupWebViewHost {
                 swSettings.setCacheMode(WebSettings.LOAD_DEFAULT);
             } catch (Exception ignored) { /* ServiceWorkerController unavailable on some OEM WebViews */ }
         }
-        WebView wv = new WebView(ctx);
+        WebView wv = new BackupWebView(ctx);
         wv.setBackgroundColor(0xFFFFFFFF);
         WebSettings settings = wv.getSettings();
         settings.setJavaScriptEnabled(true);

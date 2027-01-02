@@ -174,6 +174,24 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        BackupWebViewHost.get(this).onActivityVisibilityChanged(this, true);
+    }
+
+    @Override
+    protected void onPause() {
+        BackupWebViewHost.get(this).onActivityVisibilityChanged(this, false);
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        BackupWebViewHost.get(this).onActivityVisibilityChanged(this, false);
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
         if (root != null && fullscreenView != null) {
             root.removeView(fullscreenView);

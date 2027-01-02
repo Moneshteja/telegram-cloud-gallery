@@ -2555,8 +2555,7 @@ async function sendAccountFileWithProgress(
         size,
         partSize,
         dcId,
-        // Fast mode uses teleproto's full 4 MB budget (8 x 512 KB); resumable keeps 6 x 512 KB.
-        maxInflight: resume ? 6 : 8,
+        maxInflight: 6,
         read: readSlice,
         signal,
         onPart: () => {

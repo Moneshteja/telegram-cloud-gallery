@@ -64,12 +64,12 @@ jobs:
             APK_FILE="public/CloudGallery.apk"
           fi
           if [ -n "$APK_FILE" ]; then
-            if gh release view apk-v4.8 >/dev/null 2>&1; then
-              gh release upload apk-v4.8 "$APK_FILE" --clobber
+            if gh release view apk-v4.9 >/dev/null 2>&1; then
+              gh release upload apk-v4.9 "$APK_FILE" --clobber
             else
-              gh release create apk-v4.8 "$APK_FILE" \
-                --title "Telegram Cloud Gallery APK 4.8" \
-                --notes "APK 4.8 (versionCode 24): keeps uploads actively running when switching to other apps (BackupWebView window-visibility override while uploading, RENDERER_PRIORITY_IMPORTANT boost, 2s resumeTimers keep-alive tick, and WifiLock during backup only) and removes the redundant Fast/Resumable toggle so async resumable sync is always enabled."
+              gh release create apk-v4.9 "$APK_FILE" \
+                --title "Telegram Cloud Gallery APK 4.9" \
+                --notes "APK 4.9 (versionCode 25): keeps uploads running smoothly even when the phone screen is locked (overrides onScreenStateChanged/onVisibilityChanged/onVisibilityAggregated/onWindowFocusChanged while backing up, adds a dynamic ACTION_SCREEN_OFF receiver to re-assert WebView awake state, renews WakeLock every 10 minutes during long uploads, and adds an optional Unrestricted battery prompt). All locks and receivers turn completely off when idle."
             fi
           else
             echo "No APK available; skipping release upload."

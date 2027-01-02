@@ -528,6 +528,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   });
   const [notifPermission, setNotifPermission] = useState("");
   const [exactAlarmAllowed, setExactAlarmAllowed] = useState<boolean | null>(null);
+  const [batteryOptIgnored, setBatteryOptIgnored] = useState<boolean | null>(null);
   const cancelRunRef = useRef(false);
   // Set when the page is opened from the daily backup reminder notification or scheduled foreground service.
   // The app opens ?view=backup&autostart=1 for automatic scheduled runs.
@@ -744,6 +745,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     if (!b || typeof b.getNotificationPermission !== "function") {
       setNotifPermission("");
       setExactAlarmAllowed(null);
+      setBatteryOptIgnored(null);
       return;
     }
     try {
@@ -759,6 +761,15 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
     } catch {
       setExactAlarmAllowed(null);
+    }
+    try {
+      if (typeof b.isBatteryOptimizationIgnored === "function") {
+        setBatteryOptIgnored(Boolean(b.isBatteryOptimizationIgnored()));
+      } else {
+        setBatteryOptIgnored(null);
+      }
+    } catch {
+      setBatteryOptIgnored(null);
     }
     refreshScheduleDebug();
   }, [refreshScheduleDebug]);
@@ -2679,6 +2690,27 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                 }}
               >
                 Allow exact timing
+              </button>
+            </div>
+          ) : null}
+          {useAndroidFolders && batteryOptIgnored === false ? (
+            <div className="empty-state" style={{ marginBottom: 8, padding: 12, textAlign: "left" }}>
+              <p style={{ marginTop: 0 }}>Battery optimization is on. Allow <strong>Unrestricted battery</strong> so backups keep uploading reliably while your screen is locked. The app still stops completely when no backup is running.</p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const b = getAndroidBridge();
+                  try {
+                    if (b && typeof b.requestIgnoreBatteryOptimizations === "function") b.requestIgnoreBatteryOptimizations();
+                  } catch {
+                    /* ignore */
+                  }
+                  window.setTimeout(refreshNotifPermission, 800);
+                  window.setTimeout(refreshNotifPermission, 2000);
+                }}
+              >
+                Allow unrestricted battery
               </button>
             </div>
           ) : null}

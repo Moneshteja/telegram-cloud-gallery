@@ -5,8 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -18,9 +20,10 @@ import android.os.PowerManager;
 /**
  * Foreground Service (type=dataSync) that runs ONLY while a backup is actively running.
  * - Idle / browsing gallery: service is NOT running at all.
- * - Manual backup started and user switches apps or closes/swipes app: service keeps the shared
- *   backup WebView alive (unpaused timers, renderer priority IMPORTANT, partial WakeLock, WifiLock)
- *   with live progress notification until all files finish or cancel.
+ * - Manual backup started and user switches apps, locks the screen, or closes/swipes app: service
+ *   keeps the shared backup WebView alive (unpaused timers, renderer priority IMPORTANT, spoofed
+ *   screen/visibility/focus state, partial WakeLock, WifiLock) with live progress notification
+ *   until all files finish or cancel.
  * - Scheduled alarm fires with app closed: BackupAlarmReceiver starts this service headless,
  *   which loads ?view=backup&autostart=1 in BackupWebViewHost, runs the backup, then stops itself.
  */
@@ -43,7 +46,8 @@ public class BackupForegroundService extends Service {
     private static final String EXTRA_FAIL = "fail";
     private static final String EXTRA_DETAILS = "details";
 
-    private static final long WAKELOCK_MAX_MS = 30L * 60L * 1000L; // 30 min safety cap
+    private static final long WAKELOCK_MAX_MS = 30L * 60L * 1000L; // 30 min rolling safety cap
+    private static final long WAKELOCK_RENEW_MS = 10L * 60L * 1000L; // renew every 10 min while uploading
     private static final long SCHEDULED_STARTUP_WATCHDOG_MS = 90L * 1000L; // 90s to start uploading
     private static final long SCHEDULED_HYDRATION_GRACE_MS = 20L * 1000L; // 20s grace for WebView/React hydration
     private static final long STALL_WATCHDOG_MS = 10L * 60L * 1000L; // 10 min without progress
@@ -56,14 +60,44 @@ public class BackupForegroundService extends Service {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
+    private long wakeLockAcquiredAt = 0L;
     private WifiManager.WifiLock wifiLock;
     private boolean foregroundStarted = false;
     private boolean scheduledLaunch = false;
+    private boolean screenReceiverRegistered = false;
+
+    private final Runnable screenOffReassert = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || (!backupActive && !scheduledLaunch)) return;
+            acquireWakeLock();
+            BackupWebViewHost.get(getApplicationContext()).keepWebViewAwake();
+        }
+    };
+
+    private final BroadcastReceiver screenStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !running || (!backupActive && !scheduledLaunch)) return;
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                acquireWakeLock();
+                BackupWebViewHost.get(getApplicationContext()).onScreenPowerChanged(true);
+                handler.removeCallbacks(screenOffReassert);
+                handler.postDelayed(screenOffReassert, 300L);
+                handler.postDelayed(screenOffReassert, 1000L);
+            } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                handler.removeCallbacks(screenOffReassert);
+                BackupWebViewHost.get(getApplicationContext()).onScreenPowerChanged(false);
+            }
+        }
+    };
 
     private final Runnable bgKeepAliveTick = new Runnable() {
         @Override
         public void run() {
             if (!running || (!backupActive && !scheduledLaunch)) return;
+            acquireWakeLock();
             BackupWebViewHost.get(getApplicationContext()).keepWebViewAwake();
             handler.postDelayed(this, BG_KEEPALIVE_TICK_MS);
         }
@@ -242,6 +276,30 @@ public class BackupForegroundService extends Service {
         super.onCreate();
         running = true;
         activeRef = new java.lang.ref.WeakReference<BackupForegroundService>(this);
+        registerScreenReceiver();
+    }
+
+    private void registerScreenReceiver() {
+        if (screenReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenStateReceiver, filter);
+            }
+            screenReceiverRegistered = true;
+        } catch (Exception ignored) { /* ignore */ }
+    }
+
+    private void unregisterScreenReceiver() {
+        if (!screenReceiverRegistered) return;
+        try {
+            unregisterReceiver(screenStateReceiver);
+        } catch (Exception ignored) { /* ignore */ }
+        screenReceiverRegistered = false;
     }
 
     @Override
@@ -302,6 +360,7 @@ public class BackupForegroundService extends Service {
             handler.removeCallbacks(startupWatchdog);
             handler.removeCallbacks(stallWatchdog);
             handler.removeCallbacks(bgKeepAliveTick);
+            handler.removeCallbacks(screenOffReassert);
             BackupWebViewHost.get(getApplicationContext()).requestCancelFromNative();
             Notification n = buildProgressNotification("Cancelling backup…", "Stopping active upload", 0, 0);
             if (foregroundStarted) {
@@ -362,6 +421,8 @@ public class BackupForegroundService extends Service {
         handler.removeCallbacks(stallWatchdog);
         handler.removeCallbacks(cancelHardStop);
         handler.removeCallbacks(bgKeepAliveTick);
+        handler.removeCallbacks(screenOffReassert);
+        unregisterScreenReceiver();
         backupActive = false;
         scheduledLaunch = false;
         scheduledStartedAt = 0L;
@@ -414,8 +475,10 @@ public class BackupForegroundService extends Service {
                     wakeLock.setReferenceCounted(false);
                 }
             }
-            if (wakeLock != null && !wakeLock.isHeld()) {
+            long now = System.currentTimeMillis();
+            if (wakeLock != null && (!wakeLock.isHeld() || (now - wakeLockAcquiredAt) >= WAKELOCK_RENEW_MS)) {
                 wakeLock.acquire(WAKELOCK_MAX_MS);
+                wakeLockAcquiredAt = now;
             }
         } catch (Exception ignored) { /* ignore */ }
         try {
@@ -531,6 +594,8 @@ public class BackupForegroundService extends Service {
         handler.removeCallbacks(stallWatchdog);
         handler.removeCallbacks(cancelHardStop);
         handler.removeCallbacks(bgKeepAliveTick);
+        handler.removeCallbacks(screenOffReassert);
+        unregisterScreenReceiver();
         releaseWakeLock();
         running = false;
         backupActive = false;

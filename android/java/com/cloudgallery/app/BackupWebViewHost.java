@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -157,12 +158,17 @@ final class BackupWebViewHost {
     private WebView webView;
     private WeakReference<MainActivity> activityRef = new WeakReference<MainActivity>(null);
     private volatile boolean activityForeground = false;
+    private volatile boolean screenOff = false;
     private volatile String currentMainFrameUrl = "";
+
+    private static boolean shouldStayAwake() {
+        return BackupForegroundService.isBackupActive() || BackupForegroundService.isRunning();
+    }
 
     /**
      * WebView subclass that keeps Chromium's JS renderer/timers/network active even when the user
-     * switches to another app — ONLY while a backup is actively running. When idle, visibility
-     * propagates normally so zero background work runs.
+     * switches to another app OR locks the phone screen — ONLY while a backup service is running.
+     * When idle, visibility/screen/focus signals propagate normally so zero background work runs.
      */
     private static final class BackupWebView extends WebView {
         BackupWebView(Context ctx) {
@@ -171,15 +177,64 @@ final class BackupWebViewHost {
 
         @Override
         protected void onWindowVisibilityChanged(int visibility) {
-            if (visibility != View.VISIBLE && BackupForegroundService.isBackupActive()) {
+            if (visibility != View.VISIBLE && shouldStayAwake()) {
                 super.onWindowVisibilityChanged(View.VISIBLE);
                 return;
             }
             super.onWindowVisibilityChanged(visibility);
         }
 
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            if (visibility != View.VISIBLE && shouldStayAwake()) {
+                super.onVisibilityChanged(changedView, View.VISIBLE);
+                return;
+            }
+            super.onVisibilityChanged(changedView, visibility);
+        }
+
+        @Override
+        public void onVisibilityAggregated(boolean isVisible) {
+            if (!isVisible && shouldStayAwake()) {
+                super.onVisibilityAggregated(true);
+                return;
+            }
+            super.onVisibilityAggregated(isVisible);
+        }
+
+        @Override
+        public void onWindowFocusChanged(boolean hasWindowFocus) {
+            if (!hasWindowFocus && shouldStayAwake()) {
+                super.onWindowFocusChanged(true);
+                return;
+            }
+            super.onWindowFocusChanged(hasWindowFocus);
+        }
+
+        @Override
+        public void onScreenStateChanged(int screenState) {
+            if (screenState != View.SCREEN_STATE_ON && shouldStayAwake()) {
+                super.onScreenStateChanged(View.SCREEN_STATE_ON);
+                return;
+            }
+            super.onScreenStateChanged(screenState);
+        }
+
         void applyVisibilityRaw(int visibility) {
             super.onWindowVisibilityChanged(visibility);
+        }
+
+        void applyViewVisibilityRaw(int visibility) {
+            super.onVisibilityChanged(this, visibility);
+            super.onVisibilityAggregated(visibility == View.VISIBLE);
+        }
+
+        void applyFocusRaw(boolean hasWindowFocus) {
+            super.onWindowFocusChanged(hasWindowFocus);
+        }
+
+        void applyScreenStateRaw(int screenState) {
+            super.onScreenStateChanged(screenState);
         }
     }
 
@@ -246,14 +301,44 @@ final class BackupWebViewHost {
         }
     }
 
+    private boolean isDeviceInteractive() {
+        try {
+            PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private void assertWebViewAwakeLocked(BackupWebView bwv) {
+        try {
+            bwv.applyScreenStateRaw(View.SCREEN_STATE_ON);
+            bwv.applyVisibilityRaw(View.VISIBLE);
+            bwv.applyViewVisibilityRaw(View.VISIBLE);
+            bwv.applyFocusRaw(true);
+        } catch (Exception ignored) { /* ignore */ }
+    }
+
+    void onScreenPowerChanged(boolean isOff) {
+        screenOff = isOff;
+        if (isOff) {
+            if (shouldStayAwake()) {
+                keepWebViewAwake();
+            }
+        } else if (activityForeground || shouldStayAwake()) {
+            keepWebViewAwake();
+        }
+    }
+
     void onActivityVisibilityChanged(MainActivity activity, boolean foreground) {
         MainActivity current = activityRef.get();
         if (current != activity) return;
         activityForeground = foreground;
         if (foreground) {
+            screenOff = !isDeviceInteractive();
             keepWebViewAwake();
-        } else if (BackupForegroundService.isBackupActive() || BackupForegroundService.isRunning()) {
-            // User switched to another app while a backup is running: prevent WebView from pausing/throttling!
+        } else if (shouldStayAwake()) {
+            // User switched apps or locked the screen while a backup is running: keep WebView active!
             keepWebViewAwake();
         } else if (webView != null) {
             setRendererBoost(false);
@@ -266,16 +351,18 @@ final class BackupWebViewHost {
             @Override
             public void run() {
                 if (webView == null) return;
-                boolean boost = BackupForegroundService.isBackupActive() || BackupForegroundService.isRunning();
+                boolean boost = shouldStayAwake();
+                if (!boost && !activityForeground) {
+                    setRendererBoost(false);
+                    return;
+                }
                 setRendererBoost(boost);
                 try {
                     webView.onResume();
                     webView.resumeTimers();
                 } catch (Exception ignored) { /* ignore */ }
                 if (boost && webView instanceof BackupWebView) {
-                    try {
-                        ((BackupWebView) webView).applyVisibilityRaw(View.VISIBLE);
-                    } catch (Exception ignored) { /* ignore */ }
+                    assertWebViewAwakeLocked((BackupWebView) webView);
                 }
             }
         });
@@ -331,7 +418,7 @@ final class BackupWebViewHost {
                 contextWrapper.setBaseContext(appCtx);
             }
         }
-        if (BackupForegroundService.isBackupActive() || BackupForegroundService.isRunning()) {
+        if (shouldStayAwake()) {
             keepWebViewAwake();
         } else {
             destroyWebView();
@@ -353,9 +440,7 @@ final class BackupWebViewHost {
                     webView.resumeTimers();
                 } catch (Exception ignored) { /* ignore */ }
                 if (webView instanceof BackupWebView) {
-                    try {
-                        ((BackupWebView) webView).applyVisibilityRaw(View.VISIBLE);
-                    } catch (Exception ignored) { /* ignore */ }
+                    assertWebViewAwakeLocked((BackupWebView) webView);
                 }
                 currentMainFrameUrl = url;
                 webView.loadUrl(url);
@@ -369,12 +454,18 @@ final class BackupWebViewHost {
             @Override
             public void run() {
                 setRendererBoost(false);
+                boolean interactive = !screenOff && isDeviceInteractive();
+                screenOff = !interactive;
                 if (activityRef.get() == null) {
                     destroyWebView();
-                } else if (!activityForeground && webView != null) {
+                } else if ((!activityForeground || !interactive) && webView != null) {
                     if (webView instanceof BackupWebView) {
+                        BackupWebView bwv = (BackupWebView) webView;
                         try {
-                            ((BackupWebView) webView).applyVisibilityRaw(View.GONE);
+                            if (!interactive) bwv.applyScreenStateRaw(View.SCREEN_STATE_OFF);
+                            bwv.applyVisibilityRaw(View.GONE);
+                            bwv.applyViewVisibilityRaw(View.GONE);
+                            bwv.applyFocusRaw(false);
                         } catch (Exception ignored) { /* ignore */ }
                     }
                     try { webView.onPause(); } catch (Exception ignored) { /* ignore */ }
@@ -1613,6 +1704,49 @@ final class BackupWebViewHost {
         public void setAutoBackupTime(String time) {
             if (!isTrustedOrigin()) return;
             BackupAlarmReceiver.setTime(appCtx, time);
+        }
+
+        @JavascriptInterface
+        public boolean isBatteryOptimizationIgnored() {
+            if (!isTrustedOrigin()) return true;
+            try {
+                PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+                return pm == null || pm.isIgnoringBatteryOptimizations(appCtx.getPackageName());
+            } catch (Exception e) {
+                return true;
+            }
+        }
+
+        @JavascriptInterface
+        public void requestIgnoreBatteryOptimizations() {
+            if (!isTrustedOrigin()) return;
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:" + appCtx.getPackageName()));
+                        MainActivity a = activityRef.get();
+                        if (a != null) a.startActivity(i);
+                        else {
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            appCtx.startActivity(i);
+                        }
+                        return;
+                    } catch (Exception ignored) { /* fallback below */ }
+                    try {
+                        Intent i = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                        MainActivity a = activityRef.get();
+                        if (a != null) a.startActivity(i);
+                        else {
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            appCtx.startActivity(i);
+                        }
+                        return;
+                    } catch (Exception ignored) { /* fallback below */ }
+                    openAppDetails();
+                }
+            });
         }
 
         @JavascriptInterface

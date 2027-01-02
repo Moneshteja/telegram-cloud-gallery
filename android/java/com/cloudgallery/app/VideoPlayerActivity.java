@@ -15,7 +15,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
+/**
+ * Local cached-video player with audio-track switching.
+ * Validates that EXTRA_PATH resolves strictly inside getCacheDir() before reading or deleting.
+ */
 public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callback, MediaPlayer.OnPreparedListener, MediaPlayer.OnErrorListener {
     public static final String EXTRA_PATH = "path";
 
@@ -27,11 +33,32 @@ public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callb
     private Button tracksButton;
     private String path;
     private boolean prepared = false;
+    private boolean pathValidated = false;
+
+    private final Runnable progressTick = new Runnable() {
+        @Override
+        public void run() {
+            if (mediaPlayer == null || !prepared || seekBar == null) return;
+            try {
+                int pos = mediaPlayer.getCurrentPosition();
+                int dur = mediaPlayer.getDuration();
+                if (dur > 0) seekBar.setProgress((int) ((long) pos * 1000L / dur));
+            } catch (Exception ignored) { /* ignore */ }
+            seekBar.postDelayed(this, 500);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        path = getIntent().getStringExtra(EXTRA_PATH);
+        String rawPath = getIntent() != null ? getIntent().getStringExtra(EXTRA_PATH) : null;
+        if (!AppSecurity.isPathInsideDir(getCacheDir(), rawPath)) {
+            Toast.makeText(this, "Invalid video file.", Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
+        path = rawPath;
+        pathValidated = true;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -71,9 +98,11 @@ public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callb
         playPause.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (mediaPlayer == null) return;
-                if (mediaPlayer.isPlaying()) mediaPlayer.pause();
-                else mediaPlayer.start();
+                if (mediaPlayer == null || !prepared) return;
+                try {
+                    if (mediaPlayer.isPlaying()) mediaPlayer.pause();
+                    else mediaPlayer.start();
+                } catch (Exception ignored) { /* ignore */ }
             }
         });
         tracksButton.setOnClickListener(new View.OnClickListener() {
@@ -85,19 +114,21 @@ public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callb
 
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
-            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 if (fromUser && mediaPlayer != null && prepared) {
-                    int dur = mediaPlayer.getDuration();
-                    if (dur > 0) mediaPlayer.seekTo(progress * dur / 1000);
+                    try {
+                        int dur = mediaPlayer.getDuration();
+                        if (dur > 0) mediaPlayer.seekTo((int) ((long) progress * dur / 1000L));
+                    } catch (Exception ignored) { /* ignore */ }
                 }
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) { }
-            @Override public void onStopTrackingTouch(SeekBar seekBar) { }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { }
         });
     }
 
     private void startPlayback() {
-        if (surfaceHolder == null || path == null) return;
+        if (surfaceHolder == null || !pathValidated || path == null) return;
         try {
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(path);
@@ -120,7 +151,13 @@ public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callb
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) { }
 
     @Override
-    public void surfaceDestroyed(SurfaceHolder holder) { }
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        if (mediaPlayer != null) {
+            try {
+                mediaPlayer.setDisplay(null);
+            } catch (Exception ignored) { /* ignore */ }
+        }
+    }
 
     @Override
     public void onPrepared(MediaPlayer mp) {
@@ -128,23 +165,14 @@ public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callb
         tracksButton.setEnabled(true);
         mp.start();
         trackLabel.setText("Playing");
-        final MediaPlayer m = mp;
-        seekBar.post(new Runnable() {
-            @Override
-            public void run() {
-                if (mediaPlayer == null || !prepared) return;
-                try {
-                    int pos = mediaPlayer.getCurrentPosition();
-                    int dur = mediaPlayer.getDuration();
-                    if (dur > 0) seekBar.setProgress(pos * 1000 / dur);
-                } catch (Exception ignored) { }
-                seekBar.postDelayed(this, 500);
-            }
-        });
+        if (seekBar != null) {
+            seekBar.removeCallbacks(progressTick);
+            seekBar.post(progressTick);
+        }
     }
 
     private void showTrackDialog() {
-        if (mediaPlayer == null) return;
+        if (mediaPlayer == null || !prepared) return;
         MediaPlayer.TrackInfo[] infos;
         try { infos = mediaPlayer.getTrackInfo(); }
         catch (Exception e) { infos = null; }
@@ -152,15 +180,15 @@ public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callb
             Toast.makeText(this, "No audio track info available.", Toast.LENGTH_SHORT).show();
             return;
         }
-        final java.util.List<Integer> audioIndices = new java.util.ArrayList<Integer>();
-        final java.util.List<String> labels = new java.util.ArrayList<String>();
+        final List<Integer> audioIndices = new ArrayList<Integer>();
+        final List<String> labels = new ArrayList<String>();
         for (int i = 0; i < infos.length; i++) {
             MediaPlayer.TrackInfo ti = infos[i];
             if (ti == null) continue;
             if (ti.getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
                 audioIndices.add(i);
                 String label = ti.getLanguage();
-                if (label == null || label.isEmpty()) label = "Track " + (audioIndices.size());
+                if (label == null || label.isEmpty()) label = "Track " + audioIndices.size();
                 labels.add(label);
             }
         }
@@ -196,14 +224,21 @@ public class VideoPlayerActivity extends Activity implements SurfaceHolder.Callb
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
+        if (seekBar != null) {
+            seekBar.removeCallbacks(progressTick);
+        }
         if (mediaPlayer != null) {
-            try { mediaPlayer.release(); } catch (Exception ignored) { }
+            try { mediaPlayer.release(); } catch (Exception ignored) { /* ignore */ }
             mediaPlayer = null;
         }
-        if (path != null) try { new File(path).delete(); } catch (Exception ignored) { }
+        if (pathValidated && path != null && AppSecurity.isPathInsideDir(getCacheDir(), path)) {
+            try { new File(path).delete(); } catch (Exception ignored) { /* ignore */ }
+        }
+        super.onDestroy();
     }
 
     @Override
-    public void onBackPressed() { super.onBackPressed(); }
+    public void onBackPressed() {
+        super.onBackPressed();
+    }
 }

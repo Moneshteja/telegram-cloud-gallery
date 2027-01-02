@@ -41,7 +41,7 @@ function mbText(bytes: number): string {
   return v >= 100 ? String(Math.round(v)) : v.toFixed(1);
 }
 
-type AndroidFolder = { id: string; name: string };
+type AndroidFolder = { id: string; name: string; hasRead?: boolean; hasWrite?: boolean };
 type AndroidFile = { docId: string; name: string; relPath: string; size: number; mtime: number; mime: string };
 
 // One target chat per folder. The top backup chat is the default.
@@ -491,8 +491,10 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     }
   });
   const [notifPermission, setNotifPermission] = useState("");
-  // Set when the page is opened from the daily backup reminder notification.
-  // The app opens ?view=backup on a reminder tap (older app builds) and may add autostart=1.
+  const [exactAlarmAllowed, setExactAlarmAllowed] = useState<boolean | null>(null);
+  const cancelRunRef = useRef(false);
+  // Set when the page is opened from the daily backup reminder notification or scheduled foreground service.
+  // The app opens ?view=backup&autostart=1 for automatic scheduled runs.
   const [autoStartPending, setAutoStartPending] = useState(() => {
     if (typeof window === "undefined") return false;
     try {
@@ -588,7 +590,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     .filter(({ handle }) => isFolderEnabled(fsFolderKey(handle)));
   const hasGrantedFolder = enabledFsFolders.some(({ index }) => permissions[index] === "granted");
   const hasAnyFolder = useAndroidFolders ? enabledAndroidFolders.length > 0 : enabledFsFolders.length > 0;
-  const hasGrantedAny = useAndroidFolders ? enabledAndroidFolders.length > 0 : hasGrantedFolder;
+  const hasGrantedAny = useAndroidFolders
+    ? enabledAndroidFolders.some((f) => f.hasRead !== false)
+    : hasGrantedFolder;
   const missingFolderChat = useAndroidFolders
     ? enabledAndroidFolders.some((f) => !chatForFolder(androidFolderKey(f.id)))
     : enabledFsFolders.some(({ handle }) => !chatForFolder(fsFolderKey(handle)));
@@ -688,12 +692,22 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
     const b = getAndroidBridge();
     if (!b || typeof b.getNotificationPermission !== "function") {
       setNotifPermission("");
+      setExactAlarmAllowed(null);
       return;
     }
     try {
       setNotifPermission(String(b.getNotificationPermission()));
     } catch {
       setNotifPermission("");
+    }
+    try {
+      if (typeof b.canScheduleExactAlarms === "function") {
+        setExactAlarmAllowed(Boolean(b.canScheduleExactAlarms()));
+      } else {
+        setExactAlarmAllowed(null);
+      }
+    } catch {
+      setExactAlarmAllowed(null);
     }
   }, []);
 
@@ -718,7 +732,14 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       const arr = JSON.parse(b.listBackupFolders() || "[]");
       setAndroidFolders(
         Array.isArray(arr)
-          ? arr.filter((f: any) => f && typeof f.id === "string").map((f: any) => ({ id: f.id, name: String(f.name || "Folder") }))
+          ? arr
+              .filter((f: any) => f && typeof f.id === "string")
+              .map((f: any) => ({
+                id: f.id,
+                name: String(f.name || "Folder"),
+                hasRead: typeof f.hasRead === "boolean" ? f.hasRead : undefined,
+                hasWrite: typeof f.hasWrite === "boolean" ? f.hasWrite : undefined,
+              }))
           : [],
       );
     } catch {
@@ -736,11 +757,22 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       refreshAndroidFolders();
     };
+    (window as any).__cgCancelBackup = () => {
+      cancelRunRef.current = true;
+      setCancelling(true);
+      try {
+        cancelRef.current?.abort();
+      } catch {
+        /* ignore */
+      }
+    };
     return () => {
       try {
         delete (window as any).__cgFolderPicked;
+        delete (window as any).__cgCancelBackup;
       } catch {
         (window as any).__cgFolderPicked = null;
+        (window as any).__cgCancelBackup = null;
       }
     };
   }, [useAndroidFolders, refreshAndroidFolders]);
@@ -1119,23 +1151,36 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   async function runAndroidBackup(auto = false): Promise<boolean> {
     const b = getAndroidBridge();
     if (!b) return true;
-    if (!androidFolders.length) return true;
-    if (!enabledAndroidFolders.length) {
-      setMessage("No folders selected for backup. Tick at least one folder.");
+    if (!androidFolders.length) {
+      if (typeof b.notifyBackupIdle === "function") b.notifyBackupIdle();
       return true;
     }
-    if (mode === "bot" && !botConnected) return true;
-    if (mode === "account" && !accountConnected) return true;
+    if (!enabledAndroidFolders.length) {
+      setMessage("No folders selected for backup. Tick at least one folder.");
+      if (typeof b.notifyBackupIdle === "function") b.notifyBackupIdle();
+      return true;
+    }
+    if (mode === "bot" && !botConnected) {
+      if (typeof b.notifyBackupIdle === "function") b.notifyBackupIdle();
+      return true;
+    }
+    if (mode === "account" && !accountConnected) {
+      if (typeof b.notifyBackupIdle === "function") b.notifyBackupIdle();
+      return true;
+    }
 
+    cancelRunRef.current = false;
     setBusy(true);
     setError(null);
     setMessage(null);
     setResults([]);
+    let finishedWithResult = false;
     try {
       const sent = loadSent();
       const entries: { folderId: string; file: AndroidFile; sig: string; key: string }[] = [];
       let totalFound = 0;
       for (const folder of enabledAndroidFolders) {
+        if (folder.hasRead === false) continue;
         let list: AndroidFile[] = [];
         try {
           const parsed = JSON.parse(b.listBackupFolderFiles(folder.id) || "[]");
@@ -1152,21 +1197,30 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       if (!totalFound) {
         setMessage("No files found in the selected folders.");
+        if (auto && typeof b.backupCompleted === "function") b.backupCompleted();
         return true;
       }
       if (!entries.length) {
         setMessage("No new files to back up. Everything was already sent.");
+        if (auto && typeof b.backupCompleted === "function") b.backupCompleted();
         return true;
       }
       const deleteAfter = deleteAfterBackup();
       const out: UploadResult[] = [];
+      let deleted = 0;
       setProgress({ done: 0, total: entries.length, current: entries[0].file.name });
-      if (b && typeof b.showBackupProgress === "function") b.showBackupProgress(0, entries.length, entries[0].file.name);
+      // Promote to a real Android Foreground Service (type=dataSync) ONLY while uploading.
+      if (typeof b.startBackupService === "function") {
+        b.startBackupService(entries.length, entries[0].file.name);
+      } else if (typeof b.showBackupProgress === "function") {
+        b.showBackupProgress(0, entries.length, entries[0].file.name);
+      }
 
       for (let i = 0; i < entries.length; i += 1) {
+        if (cancelRunRef.current) break;
         const item = entries[i];
         setProgress({ done: i, total: entries.length, current: item.file.name });
-        if (b && typeof b.showBackupProgress === "function") b.showBackupProgress(i, entries.length, item.file.name);
+        if (typeof b.showBackupProgress === "function") b.showBackupProgress(i, entries.length, item.file.name);
         let ok = false;
         let err = "";
         const ctrl = new AbortController();
@@ -1174,7 +1228,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         setCancelling(false);
         try {
           const file = await readAndroidFile(b, item.folderId, item.file);
-          if (ctrl.signal.aborted) {
+          if (ctrl.signal.aborted || cancelRunRef.current) {
             ok = false;
             err = "Cancelled.";
           } else {
@@ -1185,7 +1239,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           }
         } catch (e) {
           ok = false;
-          err = ctrl.signal.aborted ? "Cancelled." : e instanceof Error ? e.message : "Could not read the file.";
+          err = (ctrl.signal.aborted || cancelRunRef.current) ? "Cancelled." : e instanceof Error ? e.message : "Could not read the file.";
         } finally {
           if (cancelRef.current === ctrl) cancelRef.current = null;
         }
@@ -1194,7 +1248,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           saveSent(sent);
           if (deleteAfter) {
             try {
-              b.deleteBackupFile(item.folderId, item.file.docId);
+              const delErr = b.deleteBackupFile(item.folderId, item.file.docId);
+              if (!delErr) deleted += 1;
             } catch {
               /* deletion not supported or already gone */
             }
@@ -1203,22 +1258,29 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         out.push({ name: item.file.name, ok, error: ok ? "" : err });
       }
 
-      setProgress({ done: entries.length, total: entries.length, current: "" });
+      setProgress({ done: out.length, total: entries.length, current: "" });
       setFileProgress(null);
       setResults(out);
       const failed = out.filter((r) => !r.ok).length;
+      const wasCancelled = cancelRunRef.current;
       const _b = (typeof window !== "undefined" ? (window as any).AndroidGallery : null);
+      if (wasCancelled) {
+        if (_b && typeof _b.clearBackupNotification === "function") _b.clearBackupNotification();
+        if (_b && typeof _b.notifyBackupIdle === "function") _b.notifyBackupIdle();
+        setMessage(`Backup cancelled (${out.length - failed} sent before stopping).`);
+        return false;
+      }
       if (_b && typeof _b.showBackupResult === "function") {
         const failedNames = out.filter((r) => !r.ok).map((r) => r.name + ": " + r.error).join("; ");
         _b.showBackupResult(out.length - failed, failed, failedNames);
+        finishedWithResult = true;
       }
       if (_b && typeof _b.backupCompleted === "function") _b.backupCompleted();
-      const deleted = deleteAfter ? out.filter((r) => r.ok).length : 0;
       setMessage(
         failed
           ? `${out.length - failed} of ${out.length} files sent. ${failed} failed. ${deleted} deleted from the device.`
           : deleteAfter
-            ? `All ${out.length} files sent and deleted from the device.`
+            ? `All ${out.length} files sent. ${deleted} deleted from the device.`
             : `All ${out.length} files sent. Files were kept on this device.`,
       );
       return failed === 0;
@@ -1226,8 +1288,12 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       setError(e instanceof Error ? e.message : "Backup failed.");
       return false;
     } finally {
+      cancelRunRef.current = false;
       setFileProgress(null);
       setBusy(false);
+      if (!finishedWithResult && typeof b.notifyBackupIdle === "function") {
+        b.notifyBackupIdle();
+      }
     }
   }
 
@@ -1471,7 +1537,7 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       }
       let allGrantedNow = false;
       if (useAndroidFolders) {
-        allGrantedNow = enabledAndroidFolders.length > 0;
+        allGrantedNow = enabledAndroidFolders.some((f) => f.hasRead !== false);
       } else if (enabledFsFolders.length > 0) {
         const livePerms = await refreshFsPermissions(folderHandles, permMode);
         allGrantedNow = enabledFsFolders.every(({ index }) => livePerms[index] === "granted");
@@ -1527,9 +1593,11 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
   useEffect(() => {
     if (!autoStartPending || autoStartRanRef.current) return;
     if (useAndroidFolders && !getAndroidBridge()) return;
-    if (busy) return;
-    if (!hasAnyFolder) return;
-    if (!autoReady) return;
+    if (busy || botLoading || accountLoading) return;
+    if (!hasAnyFolder || !autoReady) {
+      notifyAndroidBackupIdle();
+      return;
+    }
     autoStartRanRef.current = true;
     setAutoStartPending(false);
     try {
@@ -1540,10 +1608,13 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
       /* ignore */
     }
     const today = localDayKey(new Date());
-    // A tap always retries today's backup, even if an earlier automatic try failed.
-    // If today's backup already finished, do nothing.
+    // A tap or alarm always retries today's backup, even if an earlier try failed.
+    // If today's backup already finished, shut down any idle foreground service immediately.
     try {
-      if (localStorage.getItem("backup_last_run") === today) return;
+      if (localStorage.getItem("backup_last_run") === today) {
+        notifyAndroidBackupIdle();
+        return;
+      }
     } catch {
       /* ignore */
     }
@@ -1562,8 +1633,9 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
         }
         setLastAutoRun(today);
       }
+      notifyAndroidBackupIdle();
     })();
-  }, [autoStartPending, busy, androidFolders, folderHandles, autoReady, mode, botStatus, backupChatId]);
+  }, [autoStartPending, busy, botLoading, accountLoading, androidFolders, folderHandles, autoReady, mode, botStatus, backupChatId]);
 
   if (botLoading || accountLoading) {
     return (
@@ -1992,7 +2064,17 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                         />{" "}
                         <strong>{f.name}</strong>
                       </label>
+                      {f.hasRead === false ? (
+                        <span style={{ color: "#b91c1c", fontSize: 12 }}> — permission lost</span>
+                      ) : (
+                        <span style={{ color: "#15803d", fontSize: 12 }}> — access saved</span>
+                      )}
                       {renderFolderChatPicker(androidFolderKey(f.id))}
+                      {f.hasRead === false ? (
+                        <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={addAndroidFolder} disabled={busy}>
+                          Re-grant access
+                        </button>
+                      ) : null}
                       <button type="button" className="btn btn-secondary" style={{ marginLeft: 8 }} onClick={() => removeAndroidFolder(f.id)} disabled={busy}>
                         Remove
                       </button>
@@ -2219,9 +2301,8 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
           <h3>Daily schedule</h3>
           {useAndroidFolders ? (
             <>
-              <p>At the chosen time, the app sends a notification: backup is pending. Tap the notification to open this page. The backup for that day then starts by itself.</p>
-              <p>The time uses this phone's local clock. The backup does not start by itself when the app is closed. The notification still comes. The backup starts when you tap the notification. The notification can be a few minutes late.</p>
-              <p>Open this page once after you install the app or restart the phone, so the reminder is scheduled again.</p>
+              <p>At the chosen time, the Android app starts a background backup service automatically — even if the app is closed — and stops it immediately when finished.</p>
+              <p>The time uses this phone&apos;s local clock. Scheduled backups automatically re-arm after a phone restart or app update.</p>
             </>
           ) : (
             <>
@@ -2270,6 +2351,25 @@ export default function Backup({ onSiteLogout }: { onSiteLogout: () => Promise<v
                 }}
               >
                 Open notification settings
+              </button>
+            </div>
+          ) : null}
+          {useAndroidFolders && autoEnabled && exactAlarmAllowed === false ? (
+            <div className="empty-state" style={{ marginBottom: 8, padding: 12, textAlign: "left" }}>
+              <p style={{ marginTop: 0 }}>Exact alarm permission is off. Without it, Android may delay scheduled backups by several minutes during Doze.</p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const b = getAndroidBridge();
+                  try {
+                    if (b && typeof b.openExactAlarmSettings === "function") b.openExactAlarmSettings();
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+              >
+                Allow exact timing
               </button>
             </div>
           ) : null}

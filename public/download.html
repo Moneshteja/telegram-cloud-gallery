@@ -6,20 +6,27 @@
 <title>Download Telegram Cloud Gallery APK</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 0; padding: 32px 20px; background: #0f172a; color: #e2e8f0; display: flex; flex-direction: column; align-items: center; text-align: center; }
-  .card { max-width: 420px; width: 100%; background: #1e293b; border-radius: 16px; padding: 28px 22px; }
+  .card { max-width: 440px; width: 100%; background: #1e293b; border-radius: 16px; padding: 28px 22px; }
   h1 { font-size: 22px; margin: 0 0 8px; }
   p { font-size: 15px; line-height: 1.5; color: #94a3b8; margin: 0 0 20px; }
   a.btn { display: block; background: #3b82f6; color: #fff; text-decoration: none; font-weight: 600; font-size: 17px; padding: 14px 18px; border-radius: 12px; }
   a.btn:active { background: #2563eb; }
   .meta { font-size: 13px; color: #64748b; margin-top: 14px; }
+  ul { text-align: left; font-size: 13.5px; line-height: 1.55; color: #cbd5e1; margin: 18px 0 0; padding-left: 18px; }
 </style>
 </head>
 <body>
   <div class="card">
     <h1>Telegram Cloud Gallery</h1>
-    <p>The full Telegram Cloud Gallery app for Android. It has all the features of the website: sign-in, Telegram account login, bot login, chat sync, gallery, video player and backup. Downloaded files go to your phone's Downloads folder.</p>
-    <a class="btn" href="./CloudGallery.apk" download="CloudGallery.apk">Download APK (21 KB)</a>
-    <div class="meta">Version 3.8 · Android 10 or newer</div>
+    <p>Android app with real background backups while uploading, automatic exact scheduled backups (surviving reboots), persistent folder access, and hardened WebView security.</p>
+    <a class="btn" href="https://github.com/Moneshteja/telegram-cloud-gallery/releases/latest/download/CloudGallery.apk" download="CloudGallery.apk">Download Latest APK (v4.0)</a>
+    <div class="meta">Version 4.0 · Android 10 or newer</div>
+    <ul>
+      <li>Foreground Service runs <strong>only</strong> while actively backing up</li>
+      <li>Scheduled backups auto-trigger in background &amp; re-arm after reboot</li>
+      <li>Folder access is granted once and verified automatically</li>
+      <li>Origin-locked JS bridge, strict SAF path validation, cleartext disabled</li>
+    </ul>
   </div>
 </body>
 </html>
